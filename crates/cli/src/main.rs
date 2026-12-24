@@ -1,8 +1,9 @@
 //! Command-line interface for the local append-only key-value database.
 
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use db_engine::Engine;
@@ -34,13 +35,13 @@ enum Action {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
-    Set { key: String, value: String },
-    Get { key: String },
-    Delete { key: String },
+    Set { key: Vec<u8>, value: Vec<u8> },
+    Get { key: Vec<u8> },
+    Delete { key: Vec<u8> },
 }
 
 fn main() -> ExitCode {
-    let action = match parse_args(env::args().skip(1)) {
+    let action = match parse_args(env::args_os().skip(1)) {
         Ok(action) => action,
         Err(msg) => {
             eprintln!("error: {msg}\n\n{USAGE}");
@@ -49,51 +50,69 @@ fn main() -> ExitCode {
     };
 
     match action {
-        Action::Help => {
-            println!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        Action::Run { path, command } => match execute(path, command) {
-            Ok(code) => code,
+        Action::Help => match write_stdout_line(USAGE.as_bytes()) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
+                ExitCode::from(EXIT_ERROR)
+            }
+        },
+        Action::Run { path, command } => match execute(&path, command) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("error: {}: {err}", path.display());
                 ExitCode::from(EXIT_ERROR)
             }
         },
     }
 }
 
-fn execute(path: PathBuf, command: Command) -> db_engine::Result<ExitCode> {
-    let mut engine = Engine::open(&path)?;
+fn execute(path: &Path, command: Command) -> db_engine::Result<ExitCode> {
     match command {
         Command::Set { key, value } => {
-            engine.set(key.as_bytes(), value.as_bytes())?;
+            let mut engine = Engine::open(path)?;
+            engine.set(&key, &value)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Get { key } => match engine.get(key.as_bytes())? {
-            Some(value) => {
-                // Write raw value bytes directly so arbitrary payloads survive round-trips.
-                let mut stdout = io::stdout().lock();
-                stdout.write_all(&value)?;
-                stdout.write_all(b"\n")?;
-                Ok(ExitCode::SUCCESS)
+        Command::Get { key } => {
+            let engine = Engine::open_read_only(path)?;
+            match engine.get(&key)? {
+                Some(value) => {
+                    // Write raw value bytes directly followed by a trailing newline.
+                    write_stdout_line(&value)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                None => {
+                    eprintln!("not found");
+                    Ok(ExitCode::from(EXIT_NOT_FOUND))
+                }
             }
-            None => {
-                eprintln!("not found");
-                Ok(ExitCode::from(EXIT_NOT_FOUND))
-            }
-        },
+        }
         Command::Delete { key } => {
-            engine.delete(key.as_bytes())?;
+            let mut engine = Engine::open(path)?;
+            engine.delete(&key)?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn write_stdout_line(bytes: &[u8]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    let res = stdout
+        .write_all(bytes)
+        .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush());
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
 /// Parses CLI arguments (excluding `argv[0]`) into an [`Action`].
 fn parse_args<I>(args: I) -> Result<Action, String>
 where
-    I: IntoIterator<Item = String>,
+    I: IntoIterator<Item = OsString>,
 {
     let mut iter = args.into_iter();
     let mut path = PathBuf::from(DEFAULT_DB_PATH);
@@ -104,33 +123,30 @@ where
             return Err("missing command".to_string());
         };
 
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(Action::Help),
-            "-p" | "--path" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| format!("option '{arg}' requires a file path"))?;
-                if value.is_empty() {
-                    return Err("database path cannot be empty".to_string());
-                }
-                path = PathBuf::from(value);
+        if arg == "-h" || arg == "--help" {
+            return Ok(Action::Help);
+        } else if arg == "-p" || arg == "--path" {
+            let value = iter.next().ok_or_else(|| {
+                format!("option '{}' requires a file path", arg.to_string_lossy())
+            })?;
+            if value.is_empty() {
+                return Err("database path cannot be empty".to_string());
             }
-            _ if arg.starts_with("--path=") => {
-                let value = &arg["--path=".len()..];
-                if value.is_empty() {
-                    return Err("database path cannot be empty".to_string());
-                }
-                path = PathBuf::from(value);
+            path = PathBuf::from(value);
+        } else if let Some(value) = strip_os_prefix(&arg, "--path=") {
+            if value.is_empty() {
+                return Err("database path cannot be empty".to_string());
             }
-            _ if arg.starts_with('-') => {
-                return Err(format!("unknown option '{arg}'"));
-            }
-            _ => break arg,
+            path = PathBuf::from(value);
+        } else if arg.as_encoded_bytes().starts_with(b"-") {
+            return Err(format!("unknown option '{}'", arg.to_string_lossy()));
+        } else {
+            break arg;
         }
     };
 
-    let command = match subcommand.as_str() {
-        "set" => {
+    let command = match subcommand.to_str() {
+        Some("set") => {
             let key = iter
                 .next()
                 .ok_or_else(|| "set requires <key> and <value>".to_string())?;
@@ -138,41 +154,91 @@ where
                 .next()
                 .ok_or_else(|| "set requires <key> and <value>".to_string())?;
             expect_no_extra(&mut iter, "set")?;
-            Command::Set { key, value }
+            Command::Set {
+                key: os_string_to_bytes(key, "key")?,
+                value: os_string_to_bytes(value, "value")?,
+            }
         }
-        "get" => {
+        Some("get") => {
             let key = iter
                 .next()
                 .ok_or_else(|| "get requires <key>".to_string())?;
             expect_no_extra(&mut iter, "get")?;
-            Command::Get { key }
+            Command::Get {
+                key: os_string_to_bytes(key, "key")?,
+            }
         }
-        "delete" | "del" => {
-            let key = iter
-                .next()
-                .ok_or_else(|| format!("{subcommand} requires <key>"))?;
-            expect_no_extra(&mut iter, &subcommand)?;
-            Command::Delete { key }
+        Some(cmd @ ("delete" | "del")) => {
+            let key = iter.next().ok_or_else(|| format!("{cmd} requires <key>"))?;
+            expect_no_extra(&mut iter, cmd)?;
+            Command::Delete {
+                key: os_string_to_bytes(key, "key")?,
+            }
         }
-        other => return Err(format!("unknown command '{other}'")),
+        _ => {
+            return Err(format!(
+                "unknown command '{}'",
+                subcommand.to_string_lossy()
+            ));
+        }
     };
 
     Ok(Action::Run { path, command })
 }
 
-fn expect_no_extra(iter: &mut impl Iterator<Item = String>, cmd: &str) -> Result<(), String> {
+fn expect_no_extra(iter: &mut impl Iterator<Item = OsString>, cmd: &str) -> Result<(), String> {
     if let Some(extra) = iter.next() {
-        return Err(format!("unexpected argument '{extra}' for '{cmd}'"));
+        return Err(format!(
+            "unexpected argument '{}' for '{cmd}'",
+            extra.to_string_lossy()
+        ));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn strip_os_prefix(arg: &OsStr, prefix: &str) -> Option<OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    arg.as_bytes()
+        .strip_prefix(prefix.as_bytes())
+        .map(|rest| OsStr::from_bytes(rest).to_os_string())
+}
+
+#[cfg(windows)]
+fn strip_os_prefix(arg: &OsStr, prefix: &str) -> Option<OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let prefix_utf16: Vec<u16> = prefix.encode_utf16().collect();
+    let wide: Vec<u16> = arg.encode_wide().collect();
+    wide.strip_prefix(prefix_utf16.as_slice())
+        .map(OsString::from_wide)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn strip_os_prefix(arg: &OsStr, prefix: &str) -> Option<OsString> {
+    arg.to_str()
+        .and_then(|s| s.strip_prefix(prefix))
+        .map(OsString::from)
+}
+
+#[cfg(unix)]
+fn os_string_to_bytes(arg: OsString, _label: &str) -> Result<Vec<u8>, String> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(arg.into_vec())
+}
+
+#[cfg(not(unix))]
+fn os_string_to_bytes(arg: OsString, label: &str) -> Result<Vec<u8>, String> {
+    arg.into_string()
+        .map(String::into_bytes)
+        .map_err(|_| format!("{label} must be valid UTF-8"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn args(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| (*s).to_string()).collect()
+    fn args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -182,8 +248,8 @@ mod tests {
             Action::Run {
                 path: PathBuf::from(DEFAULT_DB_PATH),
                 command: Command::Set {
-                    key: "k".into(),
-                    value: "v".into(),
+                    key: b"k".to_vec(),
+                    value: b"v".to_vec(),
                 },
             }
         );
@@ -192,7 +258,7 @@ mod tests {
             parse_args(args(&["get", "k"])).unwrap(),
             Action::Run {
                 path: PathBuf::from(DEFAULT_DB_PATH),
-                command: Command::Get { key: "k".into() },
+                command: Command::Get { key: b"k".to_vec() },
             }
         );
 
@@ -200,7 +266,7 @@ mod tests {
             parse_args(args(&["del", "k"])).unwrap(),
             Action::Run {
                 path: PathBuf::from(DEFAULT_DB_PATH),
-                command: Command::Delete { key: "k".into() },
+                command: Command::Delete { key: b"k".to_vec() },
             }
         );
     }
@@ -211,7 +277,9 @@ mod tests {
             parse_args(args(&["-p", "/tmp/a.db", "delete", "foo"])).unwrap(),
             Action::Run {
                 path: PathBuf::from("/tmp/a.db"),
-                command: Command::Delete { key: "foo".into() },
+                command: Command::Delete {
+                    key: b"foo".to_vec(),
+                },
             }
         );
 
@@ -219,7 +287,9 @@ mod tests {
             parse_args(args(&["--path=/tmp/b.db", "get", "-key"])).unwrap(),
             Action::Run {
                 path: PathBuf::from("/tmp/b.db"),
-                command: Command::Get { key: "-key".into() },
+                command: Command::Get {
+                    key: b"-key".to_vec(),
+                },
             }
         );
 
@@ -229,14 +299,107 @@ mod tests {
 
     #[test]
     fn rejects_invalid_invocations() {
-        assert!(parse_args(args(&[])).is_err());
-        assert!(parse_args(args(&["--unknown", "get", "k"])).is_err());
-        assert!(parse_args(args(&["--path"])).is_err());
-        assert!(parse_args(args(&["--path=", "get", "k"])).is_err());
-        assert!(parse_args(args(&["set", "only-key"])).is_err());
-        assert!(parse_args(args(&["set", "k", "v", "extra"])).is_err());
-        assert!(parse_args(args(&["get"])).is_err());
-        assert!(parse_args(args(&["get", "k", "extra"])).is_err());
-        assert!(parse_args(args(&["scan"])).is_err());
+        assert!(
+            parse_args(args(&[]))
+                .unwrap_err()
+                .contains("missing command")
+        );
+        assert!(
+            parse_args(args(&["--unknown", "get", "k"]))
+                .unwrap_err()
+                .contains("unknown option")
+        );
+        assert!(
+            parse_args(args(&["--path"]))
+                .unwrap_err()
+                .contains("requires a file path")
+        );
+        assert!(
+            parse_args(args(&["--path=", "get", "k"]))
+                .unwrap_err()
+                .contains("cannot be empty")
+        );
+        assert!(
+            parse_args(args(&["set", "only-key"]))
+                .unwrap_err()
+                .contains("set requires")
+        );
+        assert!(
+            parse_args(args(&["set", "k", "v", "extra"]))
+                .unwrap_err()
+                .contains("unexpected argument")
+        );
+        assert!(
+            parse_args(args(&["get"]))
+                .unwrap_err()
+                .contains("get requires")
+        );
+        assert!(
+            parse_args(args(&["get", "k", "extra"]))
+                .unwrap_err()
+                .contains("unexpected argument")
+        );
+        assert!(
+            parse_args(args(&["scan"]))
+                .unwrap_err()
+                .contains("unknown command")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parses_non_utf8_unix_args_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw_path = OsString::from_vec(b"/tmp/db-\xff\xfe.db".to_vec());
+        let raw_key = OsString::from_vec(vec![b'k', 0xff, 0x80]);
+        let raw_val = OsString::from_vec(vec![b'v', 0xfe, 0x01]);
+
+        assert_eq!(
+            parse_args(vec![
+                OsString::from("--path"),
+                raw_path.clone(),
+                OsString::from("set"),
+                raw_key.clone(),
+                raw_val.clone(),
+            ])
+            .unwrap(),
+            Action::Run {
+                path: PathBuf::from(&raw_path),
+                command: Command::Set {
+                    key: vec![b'k', 0xff, 0x80],
+                    value: vec![b'v', 0xfe, 0x01],
+                },
+            }
+        );
+
+        let mut eq_path = b"--path=".to_vec();
+        eq_path.extend_from_slice(b"/tmp/eq-\xff.db");
+        assert_eq!(
+            parse_args(vec![
+                OsString::from_vec(eq_path),
+                OsString::from("get"),
+                raw_key,
+            ])
+            .unwrap(),
+            Action::Run {
+                path: PathBuf::from(OsString::from_vec(b"/tmp/eq-\xff.db".to_vec())),
+                command: Command::Get {
+                    key: vec![b'k', 0xff, 0x80],
+                },
+            }
+        );
+
+        // Non-UTF-8 unknown option / command returns clean Err, never panics.
+        assert!(
+            parse_args(vec![OsString::from_vec(vec![b'-', 0xff])])
+                .unwrap_err()
+                .contains("unknown option")
+        );
+        assert!(
+            parse_args(vec![OsString::from_vec(vec![0xff, 0xfe])])
+                .unwrap_err()
+                .contains("unknown command")
+        );
     }
 }

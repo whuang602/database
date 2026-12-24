@@ -1,6 +1,20 @@
-//! Binary framing for records in the append-only log.
+//! Binary framing for the database file header and append-only log records.
 //!
-//! Each record is laid out sequentially on disk with little-endian length prefixes:
+//! Every database file begins with a fixed 8-byte header at offset `0`:
+//!
+//! ```text
+//! +---------+---------+-----------+
+//! | magic   | version | reserved  |
+//! | 4 B     | 1 B     | 3 B (0x0) |
+//! +---------+---------+-----------+
+//! ```
+//!
+//! - `magic`: ASCII `"DBKV"`
+//! - `version`: format version (`1`)
+//! - `reserved`: three zero bytes reserved for future format flags
+//!
+//! Immediately following the header (starting at byte offset `8`), each record
+//! is laid out sequentially on disk with little-endian length prefixes:
 //!
 //! ```text
 //! +------+------------+------------+-----------+-------------+
@@ -16,15 +30,70 @@ use std::io::{self, Read};
 
 use crate::error::{Error, Result};
 
+/// Four-byte file magic identifying a `db-engine` database file.
+pub(crate) const FILE_MAGIC: &[u8; 4] = b"DBKV";
+
+/// Current on-disk file format version.
+pub(crate) const FORMAT_VERSION: u8 = 1;
+
+/// Fixed byte length of the file header at offset 0.
+pub(crate) const FILE_HEADER_LEN: usize = 8;
+
+/// Encoded 8-byte header written at offset 0 of every newly initialized database file.
+pub(crate) const FILE_HEADER: [u8; FILE_HEADER_LEN] = [
+    FILE_MAGIC[0],
+    FILE_MAGIC[1],
+    FILE_MAGIC[2],
+    FILE_MAGIC[3],
+    FORMAT_VERSION,
+    0,
+    0,
+    0,
+];
+
 const OP_SET: u8 = 0x01;
 const OP_DELETE: u8 = 0x02;
 
-/// Fixed byte length of the record header: 1-byte op + 4-byte key_len + 4-byte val_len.
+/// Fixed byte length of a record header: 1-byte op + 4-byte key_len + 4-byte val_len.
 const HEADER_LEN: usize = 1 + 4 + 4;
 
 /// Cap initial buffer pre-allocation when decoding untrusted on-disk lengths so a
 /// corrupted length field cannot trigger an immediate OOM abort before hitting EOF.
 const MAX_INITIAL_ALLOC: usize = 64 * 1024;
+
+/// Reads and validates the 8-byte file header from `reader`.
+pub(crate) fn read_file_header<R: Read>(reader: &mut R) -> Result<()> {
+    let mut header = [0u8; FILE_HEADER_LEN];
+    if let Err(err) = reader.read_exact(&mut header) {
+        return if err.kind() == io::ErrorKind::UnexpectedEof {
+            Err(Error::InvalidFormat {
+                detail: "truncated file header",
+            })
+        } else {
+            Err(Error::Io(err))
+        };
+    }
+    validate_file_header(&header)
+}
+
+/// Validates an 8-byte file header buffer.
+pub(crate) fn validate_file_header(header: &[u8; FILE_HEADER_LEN]) -> Result<()> {
+    if &header[..4] != FILE_MAGIC {
+        return Err(Error::InvalidFormat {
+            detail: "invalid file magic",
+        });
+    }
+    let version = header[4];
+    if version != FORMAT_VERSION {
+        return Err(Error::UnsupportedVersion { version });
+    }
+    if header[5..8] != [0, 0, 0] {
+        return Err(Error::InvalidFormat {
+            detail: "non-zero reserved header bytes",
+        });
+    }
+    Ok(())
+}
 
 /// A single decoded log entry.
 #[derive(Debug, PartialEq, Eq)]
@@ -34,8 +103,7 @@ pub(crate) enum Record {
 }
 
 impl Record {
-    /// Encodes a `Set` record into a single contiguous byte buffer so the engine
-    /// can issue one `write_all` call per append.
+    /// Encodes a `Set` record into a single contiguous byte buffer.
     pub(crate) fn encode_set(key: &[u8], value: &[u8]) -> Result<Vec<u8>> {
         encode_raw(OP_SET, key, value)
     }
@@ -113,7 +181,14 @@ fn encode_raw(op: u8, key: &[u8], value: &[u8]) -> Result<Vec<u8>> {
         len: value.len(),
     })?;
 
-    let mut buf = Vec::with_capacity(HEADER_LEN + key.len() + value.len());
+    let total_len = HEADER_LEN
+        .checked_add(key.len())
+        .and_then(|n| n.checked_add(value.len()))
+        .ok_or(Error::RecordTooLarge {
+            field: "record",
+            len: usize::MAX,
+        })?;
+    let mut buf = Vec::with_capacity(total_len);
     buf.push(op);
     buf.extend_from_slice(&key_len.to_le_bytes());
     buf.extend_from_slice(&val_len.to_le_bytes());
@@ -157,6 +232,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validates_file_header_and_rejects_invalid_variants() {
+        read_file_header(&mut Cursor::new(FILE_HEADER)).unwrap();
+
+        let err = read_file_header(&mut Cursor::new(&b""[..])).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidFormat {
+                detail: "truncated file header"
+            }
+        ));
+
+        let err = read_file_header(&mut Cursor::new(&b"DBKV\x01"[..])).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidFormat {
+                detail: "truncated file header"
+            }
+        ));
+
+        let err = read_file_header(&mut Cursor::new(*b"NOPE\x01\x00\x00\x00")).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidFormat {
+                detail: "invalid file magic"
+            }
+        ));
+
+        let err = read_file_header(&mut Cursor::new(*b"DBKV\x02\x00\x00\x00")).unwrap_err();
+        assert!(matches!(err, Error::UnsupportedVersion { version: 2 }));
+
+        let err = read_file_header(&mut Cursor::new(*b"DBKV\x01\x00\x01\x00")).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidFormat {
+                detail: "non-zero reserved header bytes"
+            }
+        ));
+    }
+
+    #[test]
     fn round_trip_set_and_delete() {
         let mut stream = Vec::new();
         let r1 = Record::encode_set(b"alpha", b"one\ntwo\0three").unwrap();
@@ -167,7 +282,7 @@ mod tests {
         stream.extend_from_slice(&r3);
 
         let mut cursor = Cursor::new(stream);
-        let mut offset = 0;
+        let mut offset = FILE_HEADER_LEN as u64;
 
         let (rec, len) = Record::decode(&mut cursor, offset).unwrap().unwrap();
         assert_eq!(
@@ -226,11 +341,40 @@ mod tests {
         bytes.extend_from_slice(b"short");
 
         let mut cursor = Cursor::new(bytes);
-        let err = Record::decode(&mut cursor, 0).unwrap_err();
+        let err = Record::decode(&mut cursor, 8).unwrap_err();
         assert!(matches!(
             err,
             Error::CorruptRecord {
-                offset: 0,
+                offset: 8,
+                detail: "truncated key"
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_truncated_set_value_and_delete_key() {
+        let mut set_bytes = vec![OP_SET];
+        set_bytes.extend_from_slice(&2u32.to_le_bytes());
+        set_bytes.extend_from_slice(&5u32.to_le_bytes());
+        set_bytes.extend_from_slice(b"okab");
+        let err = Record::decode(&mut Cursor::new(set_bytes), 8).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::CorruptRecord {
+                offset: 8,
+                detail: "truncated value"
+            }
+        ));
+
+        let mut del_bytes = vec![OP_DELETE];
+        del_bytes.extend_from_slice(&4u32.to_le_bytes());
+        del_bytes.extend_from_slice(&0u32.to_le_bytes());
+        del_bytes.extend_from_slice(b"ab");
+        let err = Record::decode(&mut Cursor::new(del_bytes), 16).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::CorruptRecord {
+                offset: 16,
                 detail: "truncated key"
             }
         ));
@@ -241,11 +385,11 @@ mod tests {
         let mut unknown = vec![0xFF];
         unknown.extend_from_slice(&0u32.to_le_bytes());
         unknown.extend_from_slice(&0u32.to_le_bytes());
-        let err = Record::decode(&mut Cursor::new(unknown), 9).unwrap_err();
+        let err = Record::decode(&mut Cursor::new(unknown), 17).unwrap_err();
         assert!(matches!(
             err,
             Error::CorruptRecord {
-                offset: 9,
+                offset: 17,
                 detail: "unknown operation tag"
             }
         ));
@@ -254,11 +398,11 @@ mod tests {
         bad_delete.extend_from_slice(&1u32.to_le_bytes());
         bad_delete.extend_from_slice(&4u32.to_le_bytes());
         bad_delete.extend_from_slice(b"kval!");
-        let err = Record::decode(&mut Cursor::new(bad_delete), 18).unwrap_err();
+        let err = Record::decode(&mut Cursor::new(bad_delete), 26).unwrap_err();
         assert!(matches!(
             err,
             Error::CorruptRecord {
-                offset: 18,
+                offset: 26,
                 detail: "delete record has non-zero value length"
             }
         ));
