@@ -1,0 +1,11 @@
+[package]
+name = "db-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "db"
+path = "src/main.rs"
+
+[dependencies]
+db-engine = { path = "../engine" }
