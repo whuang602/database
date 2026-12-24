@@ -30,17 +30,35 @@ Record stream (starting at byte offset 8):
 
 Reads scan the record stream from byte offset 8 to EOF; the last record for a key wins.
 
-## Usage
+## Build & Install
+
+Compile a standalone native executable (`target/release/db`) with no runtime dependencies:
 
 ```bash
-cargo run -p db-cli -- set name alice
-cargo run -p db-cli -- get name
-cargo run -p db-cli -- delete name
+cargo build --release -p db-cli
+```
+
+Copy `target/release/db` anywhere on your `PATH`, or install it directly with:
+
+```bash
+cargo install --path crates/cli
+```
+
+## Usage
+
+Once `db` is built/installed (or invoke `./target/release/db` directly):
+
+```bash
+db set name alice
+db get name
+db delete name
 
 # Use a custom database file (defaults to ./data.db; -p / --path=<file> also supported)
-cargo run -p db-cli -- --path /tmp/test.db set k v
-cargo run -p db-cli -- --path /tmp/test.db get k
+db --path /tmp/test.db set k v
+db --path /tmp/test.db get k
 ```
+
+If you prefer running from source during development without installing, feel free to use Cargo directly as well (e.g. `cargo run -p db-cli -- get name`).
 
 `get` opens the database file read-only (does not create missing files) and writes the stored value bytes followed by a trailing newline. `del` is an alias for `delete`. Pass `--` to end option parsing before literal keys/values (e.g. `db get -- --help`).
 
