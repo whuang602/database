@@ -42,11 +42,11 @@ cargo run -p db-cli -- --path /tmp/test.db set k v
 cargo run -p db-cli -- --path /tmp/test.db get k
 ```
 
-`get` opens the database file read-only (does not create missing files) and writes the stored value bytes followed by a trailing newline. `del` is an alias for `delete`.
+`get` opens the database file read-only (does not create missing files) and writes the stored value bytes followed by a trailing newline. `del` is an alias for `delete`. Pass `--` to end option parsing before literal keys/values (e.g. `db get -- --help`).
 
 Exit codes:
 - `0` — success
-- `1` — key not found (`get`)
+- `1` — key not found (`get`, prints `not found` to stderr)
 - `2` — invalid arguments or I/O/format/corruption error (including missing database file on `get`)
 
 ## Tests

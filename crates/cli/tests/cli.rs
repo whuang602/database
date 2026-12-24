@@ -202,17 +202,36 @@ fn cli_set_on_existing_non_db_file_exits_2_and_preserves_bytes() {
     assert_eq!(fs::read(&tmp.path).unwrap(), original);
 }
 
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("db-cli-dir-{name}-{pid}-{id}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 #[cfg(unix)]
 #[test]
-fn cli_handles_non_utf8_path_key_and_value() {
+fn cli_handles_non_utf8_key_value_and_invalid_tokens() {
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
-    let mut filename = format!("db-cli-nonutf8-{}-", std::process::id()).into_bytes();
-    filename.extend_from_slice(&[0xff, 0xfe]);
-    filename.extend_from_slice(b".db");
-    let tmp = TempFile::from_path(std::env::temp_dir().join(OsString::from_vec(filename)));
-
+    // Uses a valid UTF-8 filename so this runs cleanly on macOS APFS as well as Linux.
+    let tmp = TempFile::new("nonutf8-kv");
     let key = OsString::from_vec(vec![b'k', 0xff, b'1']);
     let value = OsString::from_vec(vec![b'v', 0xfe, 0x80, b'2']);
 
@@ -230,7 +249,6 @@ fn cli_handles_non_utf8_path_key_and_value() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Round-trip via `--path=<non-utf8>` form as well.
     let mut path_arg = b"--path=".to_vec();
     path_arg.extend_from_slice(tmp.path.as_os_str().as_bytes());
     let out = Command::new(BIN)
@@ -258,6 +276,112 @@ fn cli_handles_non_utf8_path_key_and_value() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_handles_non_utf8_db_path_on_linux() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let mut filename = format!("db-cli-nonutf8-{}-", std::process::id()).into_bytes();
+    filename.extend_from_slice(&[0xff, 0xfe]);
+    filename.extend_from_slice(b".db");
+    let tmp = TempFile::from_path(std::env::temp_dir().join(OsString::from_vec(filename)));
+
+    let out = Command::new(BIN)
+        .arg("--path")
+        .arg(&tmp.path)
+        .args(["set", "k", "v"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut path_arg = b"--path=".to_vec();
+    path_arg.extend_from_slice(tmp.path.as_os_str().as_bytes());
+    let out = Command::new(BIN)
+        .arg(OsString::from_vec(path_arg))
+        .args(["get", "k"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"v\n");
+}
+
+#[test]
+fn cli_end_of_options_and_post_subcommand_guards() {
+    let dir = TempDir::new("guards");
+    let default_db = dir.path.join("data.db");
+
+    // `delete --help` and `get --help` show help, exit 0, and create no DB file.
+    for args in [&["delete", "--help"][..], &["get", "--help"][..]] {
+        let out = Command::new(BIN)
+            .current_dir(&dir.path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "args {args:?} failed");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Usage:"));
+        assert!(!default_db.exists(), "help must not create data.db");
+    }
+
+    // Stray global option after subcommand exits 2 and creates no DB file.
+    let target = dir.path.join("x.db");
+    let out = Command::new(BIN)
+        .current_dir(&dir.path)
+        .arg("set")
+        .arg("--path")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("must appear before 'set'"));
+    assert!(!default_db.exists());
+    assert!(!target.exists());
+
+    // `--` before and after subcommand, plus negative values without `--`.
+    let db = TempFile::new("double-dash");
+    let out = Command::new(BIN)
+        .arg("--path")
+        .arg(&db.path)
+        .args(["--", "set", "temp", "-5"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = Command::new(BIN)
+        .arg("--path")
+        .arg(&db.path)
+        .args(["--", "get", "temp"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"-5\n");
+
+    let out = Command::new(BIN)
+        .arg("--path")
+        .arg(&db.path)
+        .args(["set", "--", "--help", "literal-help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = Command::new(BIN)
+        .arg("--path")
+        .arg(&db.path)
+        .args(["get", "--", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"literal-help\n");
 }
 
 #[test]

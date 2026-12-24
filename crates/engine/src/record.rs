@@ -61,6 +61,9 @@ const HEADER_LEN: usize = 1 + 4 + 4;
 /// corrupted length field cannot trigger an immediate OOM abort before hitting EOF.
 const MAX_INITIAL_ALLOC: usize = 64 * 1024;
 
+/// Fixed stack buffer size for skipping or comparing key/value bytes without heap allocation.
+const SKIP_BUF_LEN: usize = 8 * 1024;
+
 /// Reads and validates the 8-byte file header from `reader`.
 pub(crate) fn read_file_header<R: Read>(reader: &mut R) -> Result<()> {
     let mut header = [0u8; FILE_HEADER_LEN];
@@ -95,80 +98,148 @@ pub(crate) fn validate_file_header(header: &[u8; FILE_HEADER_LEN]) -> Result<()>
     Ok(())
 }
 
-/// A single decoded log entry.
+/// Outcome of scanning one record while searching for a specific target key.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Record {
-    Set { key: Vec<u8>, value: Vec<u8> },
-    Delete { key: Vec<u8> },
+pub(crate) enum KeyMatch {
+    /// The record was for a different key; its payload bytes were verified and skipped.
+    Unmatched,
+    /// A `Set` record matched the target key.
+    Set(Vec<u8>),
+    /// A `Delete` tombstone matched the target key.
+    Delete,
 }
 
-impl Record {
-    /// Encodes a `Set` record into a single contiguous byte buffer.
-    pub(crate) fn encode_set(key: &[u8], value: &[u8]) -> Result<Vec<u8>> {
-        encode_raw(OP_SET, key, value)
+/// Encodes a `Set` record into a single contiguous byte buffer.
+pub(crate) fn encode_set(key: &[u8], value: &[u8]) -> Result<Vec<u8>> {
+    encode_raw(OP_SET, key, value)
+}
+
+/// Encodes a `Delete` tombstone record into a single contiguous byte buffer.
+pub(crate) fn encode_delete(key: &[u8]) -> Result<Vec<u8>> {
+    encode_raw(OP_DELETE, key, &[])
+}
+
+/// Scans the next record from `reader` against `target_key`, returning a [`KeyMatch`]
+/// and the record's total on-disk byte length.
+///
+/// Non-matching keys and values are skipped via a fixed stack buffer with zero heap
+/// allocation while still verifying that all claimed bytes exist before EOF. When
+/// `remaining` is `Some`, a header whose claimed length exceeds `remaining` fails
+/// immediately with [`Error::CorruptRecord`] before reading or allocating.
+pub(crate) fn scan_for_key<R: Read>(
+    reader: &mut R,
+    target_key: &[u8],
+    offset: u64,
+    remaining: Option<u64>,
+) -> Result<Option<(KeyMatch, u64)>> {
+    let header = match read_record_header(reader, offset, remaining)? {
+        Some(header) => header,
+        None => return Ok(None),
+    };
+
+    let key_len_u64 = u64::from(header.key_len);
+    let val_len_u64 = u64::from(header.val_len);
+
+    if key_len_u64 != target_key.len() as u64 {
+        skip_exact(reader, key_len_u64, offset, "truncated key")?;
+        skip_exact(reader, val_len_u64, offset, "truncated value")?;
+        return Ok(Some((KeyMatch::Unmatched, header.total_bytes)));
     }
 
-    /// Encodes a `Delete` tombstone record into a single contiguous byte buffer.
-    pub(crate) fn encode_delete(key: &[u8]) -> Result<Vec<u8>> {
-        encode_raw(OP_DELETE, key, &[])
+    let matched = read_and_eq(reader, target_key, offset, "truncated key")?;
+    if !matched {
+        skip_exact(reader, val_len_u64, offset, "truncated value")?;
+        return Ok(Some((KeyMatch::Unmatched, header.total_bytes)));
     }
 
-    /// Decodes the next record from `reader`, returning the record and its total
-    /// on-disk byte length.
-    ///
-    /// Returns `Ok(None)` only on a clean EOF at a record boundary. Any partial
-    /// header, partial payload, unknown op tag, or invalid tombstone fails with
-    /// [`Error::CorruptRecord`] pointing at `offset`.
-    pub(crate) fn decode<R: Read>(reader: &mut R, offset: u64) -> Result<Option<(Self, u64)>> {
-        // Read the first byte separately so we can distinguish clean EOF between
-        // records from a truncated header mid-record.
-        let op = match read_first_byte(reader)? {
-            Some(byte) => byte,
-            None => return Ok(None),
-        };
-
-        let mut lens = [0u8; HEADER_LEN - 1];
-        if let Err(err) = reader.read_exact(&mut lens) {
-            return if err.kind() == io::ErrorKind::UnexpectedEof {
-                Err(Error::CorruptRecord {
-                    offset,
-                    detail: "truncated header",
-                })
-            } else {
-                Err(Error::Io(err))
-            };
+    let outcome = match header.op {
+        OP_SET => {
+            let val_len = checked_alloc_len(header.val_len, offset, "truncated value")?;
+            let value = read_exact_bounded(reader, val_len, offset, "truncated value")?;
+            KeyMatch::Set(value)
         }
+        OP_DELETE => KeyMatch::Delete,
+        _ => unreachable!("read_record_header only returns valid op tags"),
+    };
 
-        let key_len = u32::from_le_bytes([lens[0], lens[1], lens[2], lens[3]]) as usize;
-        let val_len = u32::from_le_bytes([lens[4], lens[5], lens[6], lens[7]]) as usize;
+    Ok(Some((outcome, header.total_bytes)))
+}
 
-        let record = match op {
-            OP_SET => {
-                let key = read_exact_bounded(reader, key_len, offset, "truncated key")?;
-                let value = read_exact_bounded(reader, val_len, offset, "truncated value")?;
-                Record::Set { key, value }
-            }
-            OP_DELETE => {
-                if val_len != 0 {
-                    return Err(Error::CorruptRecord {
-                        offset,
-                        detail: "delete record has non-zero value length",
-                    });
-                }
-                let key = read_exact_bounded(reader, key_len, offset, "truncated key")?;
-                Record::Delete { key }
-            }
-            _ => {
+struct RecordHeader {
+    op: u8,
+    key_len: u32,
+    val_len: u32,
+    total_bytes: u64,
+}
+
+fn read_record_header<R: Read>(
+    reader: &mut R,
+    offset: u64,
+    remaining: Option<u64>,
+) -> Result<Option<RecordHeader>> {
+    // Read the first byte separately so we can distinguish clean EOF between
+    // records from a truncated header mid-record.
+    let op = match read_first_byte(reader)? {
+        Some(byte) => byte,
+        None => return Ok(None),
+    };
+
+    let mut lens = [0u8; HEADER_LEN - 1];
+    if let Err(err) = reader.read_exact(&mut lens) {
+        return if err.kind() == io::ErrorKind::UnexpectedEof {
+            Err(Error::CorruptRecord {
+                offset,
+                detail: "truncated header",
+            })
+        } else {
+            Err(Error::Io(err))
+        };
+    }
+
+    let key_len = u32::from_le_bytes([lens[0], lens[1], lens[2], lens[3]]);
+    let val_len = u32::from_le_bytes([lens[4], lens[5], lens[6], lens[7]]);
+
+    match op {
+        OP_SET => {}
+        OP_DELETE => {
+            if val_len != 0 {
                 return Err(Error::CorruptRecord {
                     offset,
-                    detail: "unknown operation tag",
+                    detail: "delete record has non-zero value length",
                 });
             }
-        };
-
-        let total_bytes = HEADER_LEN as u64 + key_len as u64 + val_len as u64;
-        Ok(Some((record, total_bytes)))
+        }
+        _ => {
+            return Err(Error::CorruptRecord {
+                offset,
+                detail: "unknown operation tag",
+            });
+        }
     }
+
+    let header_and_key = HEADER_LEN as u64 + u64::from(key_len);
+    let total_bytes = header_and_key + u64::from(val_len);
+    if let Some(rem) = remaining {
+        if header_and_key > rem {
+            return Err(Error::CorruptRecord {
+                offset,
+                detail: "truncated key",
+            });
+        }
+        if total_bytes > rem {
+            return Err(Error::CorruptRecord {
+                offset,
+                detail: "truncated value",
+            });
+        }
+    }
+
+    Ok(Some(RecordHeader {
+        op,
+        key_len,
+        val_len,
+        total_bytes,
+    }))
 }
 
 fn encode_raw(op: u8, key: &[u8], value: &[u8]) -> Result<Vec<u8>> {
@@ -195,6 +266,16 @@ fn encode_raw(op: u8, key: &[u8], value: &[u8]) -> Result<Vec<u8>> {
     buf.extend_from_slice(key);
     buf.extend_from_slice(value);
     Ok(buf)
+}
+
+/// Converts a 32-bit wire length to `usize` and ensures it fits in a `Vec<u8>`
+/// allocation (`<= isize::MAX`) on 32-bit targets.
+fn checked_alloc_len(len: u32, offset: u64, detail: &'static str) -> Result<usize> {
+    let len = usize::try_from(len).map_err(|_| Error::CorruptRecord { offset, detail })?;
+    if len > isize::MAX as usize {
+        return Err(Error::CorruptRecord { offset, detail });
+    }
+    Ok(len)
 }
 
 /// Reads a single byte, retrying on `EINTR`. Returns `Ok(None)` at EOF.
@@ -225,11 +306,96 @@ fn read_exact_bounded<R: Read>(
     Ok(buf)
 }
 
+/// Discards exactly `len` bytes from `reader` through a stack buffer while still
+/// verifying that all bytes are present before EOF.
+fn skip_exact<R: Read>(
+    reader: &mut R,
+    mut len: u64,
+    offset: u64,
+    detail: &'static str,
+) -> Result<()> {
+    let mut buf = [0u8; SKIP_BUF_LEN];
+    while len > 0 {
+        let chunk = usize::try_from(len.min(buf.len() as u64)).unwrap_or(buf.len());
+        match reader.read(&mut buf[..chunk]) {
+            Ok(0) => return Err(Error::CorruptRecord { offset, detail }),
+            Ok(n) => len -= n as u64,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(Error::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+/// Compares the next `expected.len()` bytes of `reader` against `expected` using
+/// a stack buffer. Always consumes all `expected.len()` bytes so truncation is
+/// detected and the reader ends at the exact start of the following field.
+fn read_and_eq<R: Read>(
+    reader: &mut R,
+    expected: &[u8],
+    offset: u64,
+    detail: &'static str,
+) -> Result<bool> {
+    let mut buf = [0u8; SKIP_BUF_LEN];
+    let mut pos = 0;
+    let mut matched = true;
+
+    while pos < expected.len() {
+        let chunk = (expected.len() - pos).min(buf.len());
+        match reader.read(&mut buf[..chunk]) {
+            Ok(0) => return Err(Error::CorruptRecord { offset, detail }),
+            Ok(n) => {
+                if matched && buf[..n] != expected[pos..pos + n] {
+                    matched = false;
+                }
+                pos += n;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(Error::Io(err)),
+        }
+    }
+
+    Ok(matched)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    /// Full decoded record used in unit tests to verify framing round-trips.
+    #[derive(Debug, PartialEq, Eq)]
+    enum DecodedRecord {
+        Set { key: Vec<u8>, value: Vec<u8> },
+        Delete { key: Vec<u8> },
+    }
+
+    fn decode_record<R: Read>(
+        reader: &mut R,
+        offset: u64,
+        remaining: Option<u64>,
+    ) -> Result<Option<(DecodedRecord, u64)>> {
+        let header = match read_record_header(reader, offset, remaining)? {
+            Some(header) => header,
+            None => return Ok(None),
+        };
+        let key_len = checked_alloc_len(header.key_len, offset, "truncated key")?;
+        let record = match header.op {
+            OP_SET => {
+                let val_len = checked_alloc_len(header.val_len, offset, "truncated value")?;
+                let key = read_exact_bounded(reader, key_len, offset, "truncated key")?;
+                let value = read_exact_bounded(reader, val_len, offset, "truncated value")?;
+                DecodedRecord::Set { key, value }
+            }
+            OP_DELETE => {
+                let key = read_exact_bounded(reader, key_len, offset, "truncated key")?;
+                DecodedRecord::Delete { key }
+            }
+            _ => unreachable!("read_record_header validates op"),
+        };
+        Ok(Some((record, header.total_bytes)))
+    }
 
     #[test]
     fn validates_file_header_and_rejects_invalid_variants() {
@@ -274,9 +440,9 @@ mod tests {
     #[test]
     fn round_trip_set_and_delete() {
         let mut stream = Vec::new();
-        let r1 = Record::encode_set(b"alpha", b"one\ntwo\0three").unwrap();
-        let r2 = Record::encode_set(b"", b"").unwrap();
-        let r3 = Record::encode_delete(b"alpha").unwrap();
+        let r1 = encode_set(b"alpha", b"one\ntwo\0three").unwrap();
+        let r2 = encode_set(b"", b"").unwrap();
+        let r3 = encode_delete(b"alpha").unwrap();
         stream.extend_from_slice(&r1);
         stream.extend_from_slice(&r2);
         stream.extend_from_slice(&r3);
@@ -284,10 +450,10 @@ mod tests {
         let mut cursor = Cursor::new(stream);
         let mut offset = FILE_HEADER_LEN as u64;
 
-        let (rec, len) = Record::decode(&mut cursor, offset).unwrap().unwrap();
+        let (rec, len) = decode_record(&mut cursor, offset, None).unwrap().unwrap();
         assert_eq!(
             rec,
-            Record::Set {
+            DecodedRecord::Set {
                 key: b"alpha".to_vec(),
                 value: b"one\ntwo\0three".to_vec(),
             }
@@ -295,10 +461,10 @@ mod tests {
         assert_eq!(len, r1.len() as u64);
         offset += len;
 
-        let (rec, len) = Record::decode(&mut cursor, offset).unwrap().unwrap();
+        let (rec, len) = decode_record(&mut cursor, offset, None).unwrap().unwrap();
         assert_eq!(
             rec,
-            Record::Set {
+            DecodedRecord::Set {
                 key: Vec::new(),
                 value: Vec::new(),
             }
@@ -306,23 +472,23 @@ mod tests {
         assert_eq!(len, r2.len() as u64);
         offset += len;
 
-        let (rec, len) = Record::decode(&mut cursor, offset).unwrap().unwrap();
+        let (rec, len) = decode_record(&mut cursor, offset, None).unwrap().unwrap();
         assert_eq!(
             rec,
-            Record::Delete {
+            DecodedRecord::Delete {
                 key: b"alpha".to_vec(),
             }
         );
         assert_eq!(len, r3.len() as u64);
         offset += len;
 
-        assert!(Record::decode(&mut cursor, offset).unwrap().is_none());
+        assert!(decode_record(&mut cursor, offset, None).unwrap().is_none());
     }
 
     #[test]
     fn rejects_truncated_header() {
         let mut cursor = Cursor::new(vec![OP_SET, 1, 0, 0]);
-        let err = Record::decode(&mut cursor, 42).unwrap_err();
+        let err = decode_record(&mut cursor, 42, None).unwrap_err();
         assert!(matches!(
             err,
             Error::CorruptRecord {
@@ -340,8 +506,10 @@ mod tests {
         bytes.extend_from_slice(&0u32.to_le_bytes());
         bytes.extend_from_slice(b"short");
 
-        let mut cursor = Cursor::new(bytes);
-        let err = Record::decode(&mut cursor, 8).unwrap_err();
+        let len = bytes.len() as u64;
+
+        // Without remaining bound (streaming EOF).
+        let err = decode_record(&mut Cursor::new(&bytes), 8, None).unwrap_err();
         assert!(matches!(
             err,
             Error::CorruptRecord {
@@ -349,6 +517,18 @@ mod tests {
                 detail: "truncated key"
             }
         ));
+
+        // With remaining bound (upfront rejection before reading payload).
+        let mut cursor = Cursor::new(&bytes);
+        let err = scan_for_key(&mut cursor, b"k", 8, Some(len)).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::CorruptRecord {
+                offset: 8,
+                detail: "truncated key"
+            }
+        ));
+        assert_eq!(cursor.position(), HEADER_LEN as u64);
     }
 
     #[test]
@@ -357,7 +537,21 @@ mod tests {
         set_bytes.extend_from_slice(&2u32.to_le_bytes());
         set_bytes.extend_from_slice(&5u32.to_le_bytes());
         set_bytes.extend_from_slice(b"okab");
-        let err = Record::decode(&mut Cursor::new(set_bytes), 8).unwrap_err();
+        let err = decode_record(&mut Cursor::new(&set_bytes), 8, None).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::CorruptRecord {
+                offset: 8,
+                detail: "truncated value"
+            }
+        ));
+        let err = scan_for_key(
+            &mut Cursor::new(&set_bytes),
+            b"ok",
+            8,
+            Some(set_bytes.len() as u64),
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             Error::CorruptRecord {
@@ -370,7 +564,7 @@ mod tests {
         del_bytes.extend_from_slice(&4u32.to_le_bytes());
         del_bytes.extend_from_slice(&0u32.to_le_bytes());
         del_bytes.extend_from_slice(b"ab");
-        let err = Record::decode(&mut Cursor::new(del_bytes), 16).unwrap_err();
+        let err = decode_record(&mut Cursor::new(&del_bytes), 16, None).unwrap_err();
         assert!(matches!(
             err,
             Error::CorruptRecord {
@@ -385,7 +579,7 @@ mod tests {
         let mut unknown = vec![0xFF];
         unknown.extend_from_slice(&0u32.to_le_bytes());
         unknown.extend_from_slice(&0u32.to_le_bytes());
-        let err = Record::decode(&mut Cursor::new(unknown), 17).unwrap_err();
+        let err = decode_record(&mut Cursor::new(unknown), 17, None).unwrap_err();
         assert!(matches!(
             err,
             Error::CorruptRecord {
@@ -398,12 +592,118 @@ mod tests {
         bad_delete.extend_from_slice(&1u32.to_le_bytes());
         bad_delete.extend_from_slice(&4u32.to_le_bytes());
         bad_delete.extend_from_slice(b"kval!");
-        let err = Record::decode(&mut Cursor::new(bad_delete), 26).unwrap_err();
+        let err = decode_record(&mut Cursor::new(bad_delete), 26, None).unwrap_err();
         assert!(matches!(
             err,
             Error::CorruptRecord {
                 offset: 26,
                 detail: "delete record has non-zero value length"
+            }
+        ));
+    }
+
+    #[test]
+    fn payload_above_64kib_round_trips_and_detects_truncation() {
+        let large_val: Vec<u8> = (0..(MAX_INITIAL_ALLOC + 37_000))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let encoded = encode_set(b"big", &large_val).unwrap();
+        let total = encoded.len() as u64;
+
+        let (hit, len) = scan_for_key(&mut Cursor::new(&encoded), b"big", 8, Some(total))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit, KeyMatch::Set(large_val));
+        assert_eq!(len, total);
+
+        // Drop the final byte and verify both streaming and remaining-bounded paths fail.
+        let truncated = &encoded[..encoded.len() - 1];
+        let err = scan_for_key(&mut Cursor::new(truncated), b"big", 8, None).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::CorruptRecord {
+                offset: 8,
+                detail: "truncated value"
+            }
+        ));
+        let err = scan_for_key(
+            &mut Cursor::new(truncated),
+            b"big",
+            8,
+            Some(truncated.len() as u64),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::CorruptRecord {
+                offset: 8,
+                detail: "truncated value"
+            }
+        ));
+    }
+
+    #[test]
+    fn scan_for_key_skips_unmatched_records_and_catches_skipped_truncation() {
+        let large_unmatched = vec![0xAB; MAX_INITIAL_ALLOC + 4096];
+        let mut stream = Vec::new();
+        // Different key length + large value.
+        let r1 = encode_set(b"other-key", &large_unmatched).unwrap();
+        // Same key length as "target" + large value.
+        let r2 = encode_set(b"targeX", &large_unmatched).unwrap();
+        // Matching Set and Delete.
+        let r3 = encode_set(b"target", b"hit").unwrap();
+        let r4 = encode_delete(b"target").unwrap();
+        stream.extend_from_slice(&r1);
+        stream.extend_from_slice(&r2);
+        stream.extend_from_slice(&r3);
+        stream.extend_from_slice(&r4);
+
+        let total = stream.len() as u64;
+        let mut cursor = Cursor::new(&stream);
+        let mut consumed = 0u64;
+
+        let (m1, n1) = scan_for_key(&mut cursor, b"target", 8 + consumed, Some(total - consumed))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1, KeyMatch::Unmatched);
+        assert_eq!(n1, r1.len() as u64);
+        consumed += n1;
+
+        let (m2, n2) = scan_for_key(&mut cursor, b"target", 8 + consumed, Some(total - consumed))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2, KeyMatch::Unmatched);
+        assert_eq!(n2, r2.len() as u64);
+        consumed += n2;
+
+        let (m3, n3) = scan_for_key(&mut cursor, b"target", 8 + consumed, Some(total - consumed))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m3, KeyMatch::Set(b"hit".to_vec()));
+        assert_eq!(n3, r3.len() as u64);
+        consumed += n3;
+
+        let (m4, n4) = scan_for_key(&mut cursor, b"target", 8 + consumed, Some(total - consumed))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m4, KeyMatch::Delete);
+        assert_eq!(n4, r4.len() as u64);
+        consumed += n4;
+
+        assert!(
+            scan_for_key(&mut cursor, b"target", 8 + consumed, Some(total - consumed))
+                .unwrap()
+                .is_none()
+        );
+
+        // Truncated skipped value (even without `remaining` hint) must still error.
+        let trunc_r2 = &r2[..r2.len() - 10];
+        let err = scan_for_key(&mut Cursor::new(trunc_r2), b"target", 8, None).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::CorruptRecord {
+                offset: 8,
+                detail: "truncated value"
             }
         ));
     }

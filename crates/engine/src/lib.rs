@@ -21,7 +21,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub use crate::error::{Error, Result};
-use crate::record::{FILE_HEADER, FILE_HEADER_LEN, Record, read_file_header};
+use crate::record::{FILE_HEADER, FILE_HEADER_LEN, KeyMatch, read_file_header, scan_for_key};
 
 /// Handle to a local append-only key-value database file.
 #[derive(Debug)]
@@ -29,6 +29,9 @@ pub struct Engine {
     path: PathBuf,
     file: File,
     writable: bool,
+    /// Serializes `seek` + `read` pairs on non-Unix platforms where `pread` is unavailable.
+    #[cfg(not(unix))]
+    read_lock: std::sync::Mutex<()>,
 }
 
 impl Engine {
@@ -46,21 +49,25 @@ impl Engine {
             .append(true)
             .open(&path)?;
 
-        if file.metadata()?.len() == 0 {
-            if let Err(err) = write_and_sync(&mut file, &FILE_HEADER) {
-                let _ = file.set_len(0);
-                return Err(Error::Io(err));
-            }
-        } else {
-            let mut header_reader = PositionalReader::new(&file, 0);
-            read_file_header(&mut header_reader)?;
+        let newly_initialized = file.metadata()?.len() == 0;
+        if newly_initialized && let Err(err) = write_and_sync(&mut file, &FILE_HEADER) {
+            let _ = file.set_len(0);
+            return Err(Error::Io(err));
         }
 
-        Ok(Self {
+        let engine = Self {
             path,
             file,
             writable: true,
-        })
+            #[cfg(not(unix))]
+            read_lock: std::sync::Mutex::new(()),
+        };
+        if !newly_initialized {
+            let mut header_reader = engine.reader(0);
+            read_file_header(&mut header_reader)?;
+        }
+
+        Ok(engine)
     }
 
     /// Opens an existing database file in read-only mode without creating it.
@@ -71,14 +78,17 @@ impl Engine {
         let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new().read(true).open(&path)?;
 
-        let mut header_reader = PositionalReader::new(&file, 0);
-        read_file_header(&mut header_reader)?;
-
-        Ok(Self {
+        let engine = Self {
             path,
             file,
             writable: false,
-        })
+            #[cfg(not(unix))]
+            read_lock: std::sync::Mutex::new(()),
+        };
+        let mut header_reader = engine.reader(0);
+        read_file_header(&mut header_reader)?;
+
+        Ok(engine)
     }
 
     /// Returns the filesystem path the database handle was opened with.
@@ -88,13 +98,19 @@ impl Engine {
 
     /// Persists `key -> value` by appending a `Set` record to the log.
     pub fn set(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        let bytes = Record::encode_set(key, value)?;
+        if !self.writable {
+            return Err(Error::ReadOnly);
+        }
+        let bytes = record::encode_set(key, value)?;
         self.append_record(&bytes)
     }
 
     /// Logically removes `key` by appending a `Delete` tombstone record to the log.
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
-        let bytes = Record::encode_delete(key)?;
+        if !self.writable {
+            return Err(Error::ReadOnly);
+        }
+        let bytes = record::encode_delete(key)?;
         self.append_record(&bytes)
     }
 
@@ -102,35 +118,45 @@ impl Engine {
     ///
     /// Reads directly from the open file handle starting immediately after the
     /// 8-byte file header so reads always observe the same inode as writes.
+    /// Non-matching records are skipped without heap allocation.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut reader = BufReader::new(PositionalReader::new(&self.file, FILE_HEADER_LEN as u64));
+        let file_len = self.file.metadata()?.len();
+        let mut reader = BufReader::new(self.reader(FILE_HEADER_LEN as u64));
         let mut offset: u64 = FILE_HEADER_LEN as u64;
         let mut latest: Option<Vec<u8>> = None;
 
-        while let Some((record, bytes_read)) = Record::decode(&mut reader, offset)? {
+        while let Some((hit, bytes_read)) = scan_for_key(
+            &mut reader,
+            key,
+            offset,
+            Some(file_len.saturating_sub(offset)),
+        )? {
             offset += bytes_read;
-            match record {
-                Record::Set {
-                    key: rec_key,
-                    value,
-                } if rec_key == key => {
-                    latest = Some(value);
-                }
-                Record::Delete { key: rec_key } if rec_key == key => {
-                    latest = None;
-                }
-                Record::Set { .. } | Record::Delete { .. } => {}
+            match hit {
+                KeyMatch::Set(value) => latest = Some(value),
+                KeyMatch::Delete => latest = None,
+                KeyMatch::Unmatched => {}
             }
         }
 
         Ok(latest)
     }
 
+    fn reader(&self, start_offset: u64) -> PositionalReader<'_> {
+        PositionalReader {
+            file: &self.file,
+            offset: start_offset,
+            #[cfg(not(unix))]
+            lock: &self.read_lock,
+        }
+    }
+
     /// Appends a pre-encoded record buffer and syncs file data to disk.
     ///
     /// If either `write_all` or `sync_data` fails, performs a best-effort
-    /// truncation back to the pre-write file length so partial or un-synced
-    /// bytes do not remain visible at EOF.
+    /// truncation back to `pre_len` so partial or un-synced bytes do not remain
+    /// visible at EOF. This rollback relies on Step 1's single-writer model and
+    /// must be revisited when Step 2+ adds concurrent writers.
     fn append_record(&mut self, encoded: &[u8]) -> Result<()> {
         if !self.writable {
             return Err(Error::ReadOnly);
@@ -153,18 +179,13 @@ fn write_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
 ///
 /// On Unix, reads use `FileExt::read_at` (`pread`) so reads neither depend on
 /// nor mutate the file handle's cursor while staying bound to the same inode.
+/// On non-Unix targets, `seek` + `read` is serialized through `Engine`'s lock
+/// so concurrent `&Engine::get` calls never race on the shared cursor.
 struct PositionalReader<'a> {
     file: &'a File,
     offset: u64,
-}
-
-impl<'a> PositionalReader<'a> {
-    fn new(file: &'a File, start_offset: u64) -> Self {
-        Self {
-            file,
-            offset: start_offset,
-        }
-    }
+    #[cfg(not(unix))]
+    lock: &'a std::sync::Mutex<()>,
 }
 
 #[cfg(unix)]
@@ -184,6 +205,7 @@ impl Read for PositionalReader<'_> {
 impl Read for PositionalReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use std::io::{Seek, SeekFrom};
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = self.file;
         file.seek(SeekFrom::Start(self.offset))?;
         let n = file.read(buf)?;
@@ -334,6 +356,81 @@ mod tests {
                 offset,
                 detail: "truncated header"
             } if offset == valid_len
+        ));
+    }
+
+    #[test]
+    fn reports_mid_file_corruption_via_get() {
+        let tmp = TempDb::new("mid-corrupt");
+        let mut engine = Engine::open(tmp.path()).unwrap();
+        engine.set(b"k1", b"v1").unwrap();
+        let corrupt_offset = fs::metadata(tmp.path()).unwrap().len();
+
+        // Inject an unknown-op record followed by a valid record.
+        let mut raw = OpenOptions::new().append(true).open(tmp.path()).unwrap();
+        raw.write_all(&[0xFF, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let tail = record::encode_set(b"k2", b"v2").unwrap();
+        raw.write_all(&tail).unwrap();
+
+        // Scanning past the earlier match for `k1` still catches mid-file corruption.
+        let err = engine.get(b"k1").unwrap_err();
+        assert!(matches!(
+            err,
+            Error::CorruptRecord {
+                offset,
+                detail: "unknown operation tag"
+            } if offset == corrupt_offset
+        ));
+    }
+
+    #[test]
+    fn round_trips_large_payloads_and_skips_large_unmatched_values() {
+        let tmp = TempDb::new("large-skip");
+        let mut engine = Engine::open(tmp.path()).unwrap();
+
+        let large_a: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        let large_b: Vec<u8> = (0..100_000).map(|i| ((i * 7) % 251) as u8).collect();
+
+        engine.set(b"other-longer-key", &large_a).unwrap();
+        engine.set(b"targeX", &large_b).unwrap();
+        engine.set(b"target", &large_a).unwrap();
+
+        assert_eq!(engine.get(b"target").unwrap(), Some(large_a));
+        assert_eq!(engine.get(b"targeX").unwrap(), Some(large_b));
+        assert_eq!(engine.get(b"missing").unwrap(), None);
+    }
+
+    #[test]
+    fn golden_on_disk_wire_format() {
+        let tmp = TempDb::new("golden-wire");
+        let mut engine = Engine::open(tmp.path()).unwrap();
+        engine.set(b"k", b"val").unwrap();
+        engine.delete(b"k").unwrap();
+
+        let expected: &[u8] = &[
+            // 8-byte file header: "DBKV", version 1, 3 reserved zero bytes
+            b'D', b'B', b'K', b'V', 0x01, 0x00, 0x00, 0x00,
+            // Set("k", "val"): op=0x01, key_len=1 (LE), val_len=3 (LE), "k", "val"
+            0x01, 1, 0, 0, 0, 3, 0, 0, 0, b'k', b'v', b'a', b'l',
+            // Delete("k"): op=0x02, key_len=1 (LE), val_len=0 (LE), "k"
+            0x02, 1, 0, 0, 0, 0, 0, 0, 0, b'k',
+        ];
+        assert_eq!(fs::read(tmp.path()).unwrap(), expected);
+    }
+
+    #[test]
+    fn open_rejects_directory_and_missing_parent_dir() {
+        let dir = std::env::temp_dir();
+        assert!(matches!(Engine::open(&dir), Err(Error::Io(_))));
+        assert!(matches!(Engine::open_read_only(&dir), Err(Error::Io(_))));
+
+        let missing_parent = dir
+            .join(format!("db-engine-no-such-dir-{}", std::process::id()))
+            .join("data.db");
+        let err = Engine::open(&missing_parent).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound
         ));
     }
 
@@ -495,6 +592,22 @@ mod tests {
             Error::UnsupportedVersion { version: 9 }
                 .to_string()
                 .contains('9')
+        );
+        assert!(
+            Error::RecordTooLarge {
+                field: "key",
+                len: usize::MAX,
+            }
+            .to_string()
+            .contains("exceeds maximum of")
+        );
+        assert!(
+            Error::RecordTooLarge {
+                field: "record",
+                len: usize::MAX
+            }
+            .to_string()
+            .contains("maximum addressable size")
         );
         assert!(Error::ReadOnly.source().is_none());
     }

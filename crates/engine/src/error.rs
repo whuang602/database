@@ -32,11 +32,18 @@ impl fmt::Display for Error {
                 write!(f, "unsupported database format version: {version}")
             }
             Error::RecordTooLarge { field, len } => {
-                write!(
-                    f,
-                    "{field} length {len} exceeds maximum of {} bytes",
-                    u32::MAX
-                )
+                if *field == "record" {
+                    write!(
+                        f,
+                        "encoded record exceeds maximum addressable size ({len} bytes)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "{field} length {len} exceeds maximum of {} bytes",
+                        u32::MAX
+                    )
+                }
             }
             Error::CorruptRecord { offset, detail } => {
                 write!(f, "corrupt record at byte offset {offset}: {detail}")
