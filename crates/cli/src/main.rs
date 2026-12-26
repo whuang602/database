@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Command-line interface for the local append-only key-value database.
 
 use std::env;
@@ -16,6 +17,9 @@ Usage:
   db [--path <file>] get [--] <key>
   db [--path <file>] delete [--] <key>
   db [--path <file>] del [--] <key>
+  db [--path <file>] keys [--] [<prefix>]
+  db [--path <file>] compact
+  db [--path <file>] stats
   db --help
 
 Options:
@@ -39,6 +43,9 @@ enum Command {
     Set { key: Vec<u8>, value: Vec<u8> },
     Get { key: Vec<u8> },
     Delete { key: Vec<u8> },
+    Keys { prefix: Vec<u8> },
+    Compact,
+    Stats,
 }
 
 enum ExecError {
@@ -80,7 +87,7 @@ fn main() -> ExitCode {
 fn execute(path: &Path, command: Command) -> Result<ExitCode, ExecError> {
     match command {
         Command::Set { key, value } => {
-            let mut engine = Engine::open(path).map_err(ExecError::Engine)?;
+            let engine = Engine::open(path).map_err(ExecError::Engine)?;
             engine.set(&key, &value).map_err(ExecError::Engine)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -99,8 +106,38 @@ fn execute(path: &Path, command: Command) -> Result<ExitCode, ExecError> {
             }
         }
         Command::Delete { key } => {
-            let mut engine = Engine::open(path).map_err(ExecError::Engine)?;
+            let engine = Engine::open(path).map_err(ExecError::Engine)?;
             engine.delete(&key).map_err(ExecError::Engine)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Keys { prefix } => {
+            let engine = Engine::open_read_only(path).map_err(ExecError::Engine)?;
+            let keys = if prefix.is_empty() {
+                engine.keys()
+            } else {
+                engine.keys_with_prefix(&prefix)
+            };
+            write_stdout_lines(&keys).map_err(ExecError::Stdout)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Compact => {
+            let engine = Engine::open(path).map_err(ExecError::Engine)?;
+            let report = engine.compact().map_err(ExecError::Engine)?;
+            let msg = format!(
+                "compacted {} keys ({} -> {} bytes)",
+                report.live_keys, report.bytes_before, report.bytes_after
+            );
+            write_stdout_line(msg.as_bytes()).map_err(ExecError::Stdout)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Stats => {
+            let engine = Engine::open_read_only(path).map_err(ExecError::Engine)?;
+            let stats = engine.stats();
+            let msg = format!(
+                "live_keys: {}\nfile_bytes: {}\nlive_bytes: {}\ndead_bytes: {}",
+                stats.live_keys, stats.file_bytes, stats.live_bytes, stats.dead_bytes
+            );
+            write_stdout_line(msg.as_bytes()).map_err(ExecError::Stdout)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -113,6 +150,25 @@ fn write_stdout_line(bytes: &[u8]) -> io::Result<()> {
         .and_then(|()| stdout.write_all(b"\n"))
         .and_then(|()| stdout.flush());
     match res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_stdout_lines(lines: &[Vec<u8>]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    for line in lines {
+        let res = stdout
+            .write_all(line)
+            .and_then(|()| stdout.write_all(b"\n"));
+        match res {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+            Err(err) => return Err(err),
+        }
+    }
+    match stdout.flush() {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(err) => Err(err),
@@ -158,7 +214,7 @@ where
     };
 
     let cmd_name = match subcommand.to_str() {
-        Some(cmd @ ("set" | "get" | "delete" | "del")) => cmd,
+        Some(cmd @ ("set" | "get" | "delete" | "del" | "keys" | "compact" | "stats")) => cmd,
         _ => {
             return Err(format!(
                 "unknown command '{}'",
@@ -219,6 +275,22 @@ where
             Command::Delete {
                 key: os_string_to_bytes(key, "key")?,
             }
+        }
+        "keys" => {
+            let prefix = match pos_iter.next() {
+                Some(p) => os_string_to_bytes(p, "prefix")?,
+                None => Vec::new(),
+            };
+            expect_no_extra(&mut pos_iter, "keys")?;
+            Command::Keys { prefix }
+        }
+        "compact" => {
+            expect_no_extra(&mut pos_iter, "compact")?;
+            Command::Compact
+        }
+        "stats" => {
+            expect_no_extra(&mut pos_iter, "stats")?;
+            Command::Stats
         }
         _ => unreachable!(),
     };

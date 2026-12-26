@@ -32,6 +32,40 @@ fn parses_set_get_delete_with_default_path() {
             command: Command::Delete { key: b"k".to_vec() },
         }
     );
+
+    assert_eq!(
+        parse_args(args(&["keys"])).unwrap(),
+        Action::Run {
+            path: PathBuf::from(DEFAULT_DB_PATH),
+            command: Command::Keys { prefix: Vec::new() },
+        }
+    );
+
+    assert_eq!(
+        parse_args(args(&["keys", "user:"])).unwrap(),
+        Action::Run {
+            path: PathBuf::from(DEFAULT_DB_PATH),
+            command: Command::Keys {
+                prefix: b"user:".to_vec(),
+            },
+        }
+    );
+
+    assert_eq!(
+        parse_args(args(&["compact"])).unwrap(),
+        Action::Run {
+            path: PathBuf::from(DEFAULT_DB_PATH),
+            command: Command::Compact,
+        }
+    );
+
+    assert_eq!(
+        parse_args(args(&["stats"])).unwrap(),
+        Action::Run {
+            path: PathBuf::from(DEFAULT_DB_PATH),
+            command: Command::Stats,
+        }
+    );
 }
 
 #[test]

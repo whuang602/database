@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Workspace targets Rust Edition 2024 and std::fs::File::try_lock / try_lock_shared (Rust 1.89+).
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run Clippy
+        run: cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+
+  doc:
+    name: Rustdoc
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --offline --workspace --no-deps
+
+  invariants:
+    name: Zero-Dependency & Zero-Unsafe Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify Cargo.lock contains only workspace crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --offline --format-version 1 > /dev/null
+          python3 - <<'PY'
+          import pathlib
+          import sys
+          import tomllib
+
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          packages = lock.get("package", [])
+          names = sorted(pkg["name"] for pkg in packages)
+          expected = ["db-cli", "db-engine"]
+          if names != expected:
+              sys.exit(f"Cargo.lock packages mismatch: expected {expected}, found {names}")
+
+          external = [pkg["name"] for pkg in packages if "source" in pkg]
+          if external:
+              sys.exit(f"External dependencies are forbidden: {external}")
+
+          print(f"Verified Cargo.lock contains only workspace crates: {names}")
+          PY
+      - name: "Verify #![forbid(unsafe_code)] and forbid unsafe across all targets"
+        shell: bash
+        env:
+          RUSTFLAGS: -F unsafe-code
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import sys
+
+          crate_roots = [
+              pathlib.Path("crates/engine/src/lib.rs"),
+              pathlib.Path("crates/cli/src/main.rs"),
+          ]
+          for path in crate_roots:
+              lines = path.read_text(encoding="utf-8").splitlines()
+              found = False
+              for raw in lines:
+                  line = raw.strip()
+                  if not line or line.startswith("//"):
+                      continue
+                  if line == "#![forbid(unsafe_code)]":
+                      found = True
+                      break
+                  if line.startswith("#!["):
+                      continue
+                  break
+              if not found:
+                  sys.exit(f"{path} is missing top-level #![forbid(unsafe_code)]")
+              print(f"Verified #![forbid(unsafe_code)] in {path}")
+          PY
+          cargo check --locked --offline --workspace --all-targets
+
+  test:
+    name: Test & Release Build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+      - name: Run workspace tests
+        run: cargo test --locked --offline --workspace
+      - name: Build release CLI binary
+        run: cargo build --locked --offline --release -p db-cli
