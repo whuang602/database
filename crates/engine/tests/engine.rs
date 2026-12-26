@@ -59,7 +59,6 @@ fn empty_db_writes_header_and_returns_none() {
     assert_eq!(engine.get(b"missing").unwrap(), None);
     assert_eq!(engine.get_versioned(b"missing").unwrap(), None);
     assert!(!engine.contains_key(b"missing"));
-    assert_eq!(fs::read(tmp.path()).unwrap(), EXPECTED_HEADER);
 
     let stats = engine.stats();
     assert_eq!(stats.live_keys, 0);
@@ -67,6 +66,10 @@ fn empty_db_writes_header_and_returns_none() {
     assert_eq!(stats.live_bytes, EXPECTED_HEADER.len() as u64);
     assert_eq!(stats.dead_bytes, 0);
     assert_eq!(stats.recovered_bytes, 0);
+
+    // Drop before reading raw bytes so Windows mandatory file locking releases the handle.
+    drop(engine);
+    assert_eq!(fs::read(tmp.path()).unwrap(), EXPECTED_HEADER);
 }
 
 #[test]
