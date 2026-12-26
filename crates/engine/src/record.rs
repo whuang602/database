@@ -14,16 +14,21 @@
 //! - `reserved`: three zero bytes reserved for future format flags
 //!
 //! Immediately following the header (starting at byte offset `8`), each log
-//! entry is wrapped in a checksummed frame:
+//! entry is wrapped in a doubly-checksummed frame:
 //!
 //! ```text
-//! +-----------+---------------+---------------------+---------------+
-//! | frame_tag | payload_len   | payload             | crc32         |
-//! | 1 B       | 4 B (u32 LE)  | payload_len B       | 4 B (u32 LE)  |
-//! +-----------+---------------+---------------------+---------------+
+//! +-----------+---------------+----------------+---------------------+---------------+
+//! | frame_tag | payload_len   | header_crc32   | payload             | payload_crc32 |
+//! | 1 B       | 4 B (u32 LE)  | 4 B (u32 LE)   | payload_len B       | 4 B (u32 LE)  |
+//! +-----------+---------------+----------------+---------------------+---------------+
 //! ```
 //!
-//! - `crc32`: IEEE 802.3 CRC-32 over `[frame_tag || payload_len || payload]`.
+//! - `header_crc32`: IEEE 802.3 CRC-32 over `[frame_tag || payload_len]`.
+//!   Validated before `payload_len` is trusted so a mid-file bit-flip in
+//!   `payload_len` is always rejected as corruption rather than mistaken for a
+//!   truncated trailing write.
+//! - `payload_crc32`: IEEE 802.3 CRC-32 over
+//!   `[frame_tag || payload_len || header_crc32 || payload]`.
 //!
 //! Frame payload layouts:
 //! - `frame_tag = 0x01` (`Set`):
@@ -34,6 +39,10 @@
 //!   `[op_count: u32 LE]` followed by `op_count` sub-operations:
 //!   - `0x01` (`Set`): `[0x01][version: u64 LE][key_len: u32 LE][val_len: u32 LE][key][value]`
 //!   - `0x02` (`Delete`): `[0x02][key_len: u32 LE][key]`
+//! - `frame_tag = 0x04` (`VersionFloor`):
+//!   `[next_version: u64 LE]` — emitted by compaction when `next_version`
+//!   exceeds `max_live_version + 1`, preserving monotonic version allocation
+//!   across delete + compact + reopen cycles.
 
 use std::io::{self, Read};
 
@@ -64,13 +73,17 @@ pub(crate) const FILE_HEADER: [u8; FILE_HEADER_LEN] = [
 pub(crate) const FRAME_SET: u8 = 0x01;
 pub(crate) const FRAME_DELETE: u8 = 0x02;
 pub(crate) const FRAME_BATCH: u8 = 0x03;
+pub(crate) const FRAME_VERSION_FLOOR: u8 = 0x04;
 
 const SUBOP_SET: u8 = 0x01;
 const SUBOP_DELETE: u8 = 0x02;
 
-/// Fixed byte length of a frame header: 1-byte tag + 4-byte payload_len.
-pub(crate) const FRAME_HEADER_LEN: usize = 1 + 4;
-/// Fixed byte length of the trailing IEEE CRC-32 checksum.
+/// Fixed byte length of the header prefix covered by `header_crc32`:
+/// 1-byte tag + 4-byte `payload_len`.
+const FRAME_HEADER_PREFIX_LEN: usize = 1 + 4;
+/// Fixed byte length of a frame header: 1-byte tag + 4-byte `payload_len` + 4-byte `header_crc32`.
+pub(crate) const FRAME_HEADER_LEN: usize = FRAME_HEADER_PREFIX_LEN + CRC_LEN;
+/// Fixed byte length of each IEEE CRC-32 checksum field.
 pub(crate) const CRC_LEN: usize = 4;
 /// Fixed byte length of a `Set` subheader: 8-byte version + 4-byte key_len + 4-byte val_len.
 const SET_SUBHEADER_LEN: usize = 8 + 4 + 4;
@@ -78,6 +91,11 @@ const SET_SUBHEADER_LEN: usize = 8 + 4 + 4;
 const DELETE_SUBHEADER_LEN: usize = 4;
 /// Fixed byte length of a `Batch` op count prefix: 4-byte op_count.
 const BATCH_COUNT_LEN: usize = 4;
+/// Fixed byte length of a `VersionFloor` payload: 8-byte `next_version`.
+const VERSION_FLOOR_PAYLOAD_LEN: usize = 8;
+/// Exact total on-disk byte length of a `FRAME_VERSION_FLOOR` frame.
+pub(crate) const VERSION_FLOOR_FRAME_BYTES: u64 =
+    (FRAME_HEADER_LEN + VERSION_FLOOR_PAYLOAD_LEN + CRC_LEN) as u64;
 
 /// Cap initial buffer pre-allocation when decoding untrusted on-disk lengths so a
 /// corrupted length field cannot trigger an immediate OOM abort.
@@ -89,6 +107,16 @@ const STREAM_BUF_LEN: usize = 8 * 1024;
 /// Exact byte length of a standalone `FRAME_SET` for a key and value of the given lengths.
 pub(crate) fn standalone_set_frame_bytes(key_len: usize, val_len: usize) -> u64 {
     (FRAME_HEADER_LEN + SET_SUBHEADER_LEN + CRC_LEN) as u64 + key_len as u64 + val_len as u64
+}
+
+/// Appends the 9-byte checksummed frame header `[tag][payload_len LE][header_crc32 LE]`.
+fn push_frame_header(buf: &mut Vec<u8>, tag: u8, payload_len: u32) {
+    let mut prefix = [0u8; FRAME_HEADER_PREFIX_LEN];
+    prefix[0] = tag;
+    prefix[1..5].copy_from_slice(&payload_len.to_le_bytes());
+    let header_crc = crc32(&prefix);
+    buf.extend_from_slice(&prefix);
+    buf.extend_from_slice(&header_crc.to_le_bytes());
 }
 
 /// Reads and validates the 8-byte file header from `reader`.
@@ -198,8 +226,7 @@ pub(crate) fn encode_set(key: &[u8], value: &[u8], version: u64) -> Result<Encod
         })?;
 
     let mut buf = Vec::with_capacity(total_len);
-    buf.push(FRAME_SET);
-    buf.extend_from_slice(&payload_len.to_le_bytes());
+    push_frame_header(&mut buf, FRAME_SET, payload_len);
     buf.extend_from_slice(&version.to_le_bytes());
     buf.extend_from_slice(&key_len.to_le_bytes());
     buf.extend_from_slice(&val_len.to_le_bytes());
@@ -218,7 +245,7 @@ pub(crate) fn encode_set(key: &[u8], value: &[u8], version: u64) -> Result<Encod
     })
 }
 
-/// Encodes a standalone `Delete` tombstone frame with trailing CRC-32.
+/// Encodes a standalone `Delete` tombstone frame with header and payload CRC-32.
 pub(crate) fn encode_delete(key: &[u8]) -> Result<Vec<u8>> {
     let key_len = u32::try_from(key.len()).map_err(|_| Error::RecordTooLarge {
         field: "key",
@@ -245,13 +272,28 @@ pub(crate) fn encode_delete(key: &[u8]) -> Result<Vec<u8>> {
         })?;
 
     let mut buf = Vec::with_capacity(total_len);
-    buf.push(FRAME_DELETE);
-    buf.extend_from_slice(&payload_len.to_le_bytes());
+    push_frame_header(&mut buf, FRAME_DELETE, payload_len);
     buf.extend_from_slice(&key_len.to_le_bytes());
     buf.extend_from_slice(key);
     let checksum = crc32(&buf);
     buf.extend_from_slice(&checksum.to_le_bytes());
     Ok(buf)
+}
+
+/// Encodes a `VersionFloor` frame recording `next_version` after compaction.
+pub(crate) fn encode_version_floor(next_version: u64) -> Vec<u8> {
+    debug_assert!(next_version >= 1, "version floor must be >= 1");
+
+    let mut buf = Vec::with_capacity(VERSION_FLOOR_FRAME_BYTES as usize);
+    push_frame_header(
+        &mut buf,
+        FRAME_VERSION_FLOOR,
+        VERSION_FLOOR_PAYLOAD_LEN as u32,
+    );
+    buf.extend_from_slice(&next_version.to_le_bytes());
+    let checksum = crc32(&buf);
+    buf.extend_from_slice(&checksum.to_le_bytes());
+    buf
 }
 
 /// Encodes a non-empty multi-key batch into a single atomic, CRC-32-protected frame.
@@ -316,8 +358,7 @@ pub(crate) fn encode_batch(ops: &[BatchEncodeOp<'_>]) -> Result<EncodedBatch> {
         })?;
 
     let mut buf = Vec::with_capacity(total_len);
-    buf.push(FRAME_BATCH);
-    buf.extend_from_slice(&payload_len.to_le_bytes());
+    push_frame_header(&mut buf, FRAME_BATCH, payload_len);
     buf.extend_from_slice(&op_count.to_le_bytes());
 
     let mut applied = Vec::with_capacity(ops.len());
@@ -378,6 +419,9 @@ pub(crate) enum ScannedOp {
     Delete {
         key: Vec<u8>,
     },
+    VersionFloor {
+        next_version: u64,
+    },
 }
 
 /// Result of scanning the next frame at `offset` in a log stream.
@@ -429,7 +473,10 @@ pub(crate) fn scan_frame<R: Read>(
         });
     }
 
-    if !matches!(frame_tag, FRAME_SET | FRAME_DELETE | FRAME_BATCH) {
+    if !matches!(
+        frame_tag,
+        FRAME_SET | FRAME_DELETE | FRAME_BATCH | FRAME_VERSION_FLOOR
+    ) {
         return Err(Error::CorruptRecord {
             offset,
             detail: "unknown frame tag",
@@ -442,8 +489,8 @@ pub(crate) fn scan_frame<R: Read>(
         });
     }
 
-    let mut len_bytes = [0u8; 4];
-    if let Err(err) = reader.read_exact(&mut len_bytes) {
+    let mut hdr_rest = [0u8; FRAME_HEADER_LEN - 1];
+    if let Err(err) = reader.read_exact(&mut hdr_rest) {
         return if err.kind() == io::ErrorKind::UnexpectedEof {
             Ok(FrameScan::TornTail {
                 detail: "truncated frame header",
@@ -452,7 +499,26 @@ pub(crate) fn scan_frame<R: Read>(
             Err(Error::Io(err))
         };
     }
-    let payload_len = u32::from_le_bytes(len_bytes);
+
+    let header_prefix = [
+        frame_tag,
+        hdr_rest[0],
+        hdr_rest[1],
+        hdr_rest[2],
+        hdr_rest[3],
+    ];
+    let stored_header_crc =
+        u32::from_le_bytes([hdr_rest[4], hdr_rest[5], hdr_rest[6], hdr_rest[7]]);
+    // Validate `header_crc32` BEFORE trusting `payload_len` so a mid-file
+    // bit-flip in `payload_len` can never impersonate a truncated torn tail.
+    if crc32(&header_prefix) != stored_header_crc {
+        return Err(Error::CorruptRecord {
+            offset,
+            detail: "frame header checksum mismatch",
+        });
+    }
+
+    let payload_len = u32::from_le_bytes([hdr_rest[0], hdr_rest[1], hdr_rest[2], hdr_rest[3]]);
     let frame_total = FRAME_HEADER_LEN as u64 + u64::from(payload_len) + CRC_LEN as u64;
     if frame_total > remaining {
         return Ok(FrameScan::TornTail {
@@ -463,8 +529,8 @@ pub(crate) fn scan_frame<R: Read>(
     let is_last_frame = frame_total == remaining;
 
     let mut crc = Crc32::new();
-    crc.update(&[frame_tag]);
-    crc.update(&len_bytes);
+    crc.update(&header_prefix);
+    crc.update(&hdr_rest[4..8]);
 
     let payload_start = offset + FRAME_HEADER_LEN as u64;
     let mut hr = HashingReader {
@@ -649,6 +715,15 @@ fn parse_frame_payload<R: Read>(
                 }
             }
             Ok(ops)
+        }
+        FRAME_VERSION_FLOOR => {
+            let ver_bytes =
+                hr.read_exact_array::<VERSION_FLOOR_PAYLOAD_LEN>("truncated version floor")?;
+            let next_version = u64::from_le_bytes(ver_bytes);
+            if next_version == 0 {
+                return Err(PayloadError::Format("invalid zero version floor"));
+            }
+            Ok(vec![ScannedOp::VersionFloor { next_version }])
         }
         _ => unreachable!("frame_tag validated by caller"),
     }

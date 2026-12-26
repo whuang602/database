@@ -2,29 +2,37 @@
 //! Append-only key-value storage engine (Format v2, pure `std`, zero `unsafe`).
 //!
 //! Every database file begins with an 8-byte format header (`DBKV`, version `2`,
-//! and three reserved zero bytes) followed by sequential IEEE CRC-32 checksummed
-//! frames (`Set`, `Delete`, and atomic multi-key `Batch` frames).
+//! and three reserved zero bytes) followed by sequential doubly-checksummed
+//! IEEE CRC-32 frames (`Set`, `Delete`, atomic multi-key `Batch`, and
+//! compaction `VersionFloor` frames).
 //!
 //! # Key properties
-//! - **O(1) `pread` lookups & ordered prefix scans**: Opening a database builds
-//!   an in-memory `BTreeMap` mapping each live key to its exact value offset,
-//!   byte length, and monotonically increasing version.
-//! - **Crash safety**: Every frame carries a trailing CRC-32 checksum. Writable
-//!   opens automatically truncate incomplete or checksum-failing trailing writes
-//!   left by power loss while rejecting mid-file corruption. New file creation
-//!   and compaction renames `fsync` the parent directory on Unix.
+//! - **`O(log N)` in-memory lookups + `O(1)` positional I/O & ordered prefix
+//!   scans**: Opening a database builds an in-memory `BTreeMap` mapping each
+//!   live key to its exact value offset, byte length, and monotonically
+//!   increasing version.
+//! - **Crash safety**: Every frame protects its header (`header_crc32`) and
+//!   payload (`payload_crc32`) with IEEE CRC-32 checksums. Writable opens
+//!   automatically truncate incomplete or checksum-failing trailing writes left
+//!   by power loss while rejecting mid-file and frame-header corruption. New
+//!   file creation and compaction renames `fsync` the parent directory on Unix.
 //! - **Atomic batches & optimistic concurrency (CAS)**: Multi-key [`WriteBatch`]
 //!   commits land in a single checksummed frame and single `sync_data()`, with
 //!   optional key-version preconditions. Single-key CAS (`set_if_version`,
 //!   `delete_if_version`, `compare_and_swap`) prevents stale writers from
 //!   clobbering newer updates.
-//! - **Online compaction**: [`Engine::compact`] rewrites only live keys into a
-//!   temp file, syncs, locks, atomically renames, syncs the parent directory,
-//!   and swaps the active handle without blocking in-flight readers.
-//! - **Concurrent readers (`Send + Sync`)**: Reads acquire a brief shared lock
-//!   on the index and perform positional `pread` I/O outside any lock, so
-//!   concurrent reads never stall behind disk writes or compaction.
-//! - **Built-in file locking, `0600` permissions, and `O_NOFOLLOW`**: Managed
+//! - **Online compaction**: [`Engine::compact`] rewrites only live keys (plus a
+//!   `VersionFloor` frame when needed to prevent version reuse across restarts)
+//!   into a temp file, syncs, atomically replaces the target file, syncs the
+//!   parent directory, and swaps the active handle (lock-free for in-flight
+//!   readers on Unix; briefly serialized on non-Unix platforms).
+//! - **Concurrent readers (`Send + Sync`)**: On Unix, reads acquire a brief
+//!   shared lock on the index and perform lock-free positional `pread` I/O
+//!   outside any lock. On non-Unix platforms (including Windows), file I/O is
+//!   serialized internally behind a mutex.
+//! - **Built-in file locking, `0600` permissions, and `O_NOFOLLOW`**: OS file
+//!   locking (advisory on Unix, mandatory on Windows), owner-only `0600`
+//!   creation permissions on Unix, and symlink refusal (`O_NOFOLLOW`) managed
 //!   directly on the opened file descriptor with zero path-reopen TOCTOU.
 
 mod crc32;
@@ -42,12 +50,16 @@ use std::sync::{Arc, Mutex, RwLock};
 pub use crate::error::{Error, Result};
 use crate::record::{
     BatchEncodeOp, EncodedBatchApplied, FILE_HEADER, FILE_HEADER_LEN, FrameScan, ScannedOp,
-    encode_batch, encode_delete, encode_set, read_file_header, scan_frame,
+    VERSION_FLOOR_FRAME_BYTES, encode_batch, encode_delete, encode_set, encode_version_floor,
+    read_file_header, scan_frame,
 };
 
 /// Default Unix file permissions for newly created database files (`rw-------`).
 #[cfg(unix)]
 const DEFAULT_UNIX_MODE: u32 = 0o600;
+
+/// Maximum attempts to allocate a unique compaction temp file on `AlreadyExists`.
+const MAX_TEMP_FILE_ATTEMPTS: usize = 64;
 
 /// A stored value along with its monotonically increasing key version (`>= 1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,11 +97,14 @@ pub struct Stats {
     pub live_keys: usize,
     /// Current size of the active database file in bytes.
     pub file_bytes: u64,
-    /// Estimated byte size of the file after compaction (header + live records).
+    /// Estimated byte size of the file after compaction (header + live records
+    /// + optional version floor).
     pub live_bytes: u64,
     /// Estimated reclaimable dead/obsolete bytes (`file_bytes.saturating_sub(live_bytes)`).
     pub dead_bytes: u64,
-    /// Number of torn trailing bytes truncated during [`Engine::open`], if any.
+    /// Number of torn trailing bytes recovered during [`Engine::open`]
+    /// (truncated on writable opens; skipped in memory on read-only opens with
+    /// `recover_torn_tail(true)`).
     pub recovered_bytes: u64,
 }
 
@@ -183,7 +198,8 @@ impl Default for OpenOptions {
 impl OpenOptions {
     /// Creates default open options:
     /// - Writable (creates the file if missing)
-    /// - Advisory file locking enabled (`try_lock` exclusive for rw, shared for ro)
+    /// - OS file locking enabled (`try_lock` exclusive for rw, shared for ro;
+    ///   advisory on Unix, mandatory on Windows)
     /// - Symlink rejection (`O_NOFOLLOW`) enabled
     /// - Torn-tail recovery enabled for writable opens, disabled for read-only opens
     /// - Unix creation mode `0o600` (owner read/write only)
@@ -204,8 +220,9 @@ impl OpenOptions {
         self
     }
 
-    /// Enables or disables OS advisory file locking (`File::try_lock` /
-    /// `File::try_lock_shared`) on the opened file descriptor.
+    /// Enables or disables OS file locking (`File::try_lock` /
+    /// `File::try_lock_shared`) on the opened file descriptor (advisory on
+    /// Unix, mandatory on Windows).
     pub fn lock(mut self, lock: bool) -> Self {
         self.lock = lock;
         self
@@ -229,8 +246,8 @@ impl OpenOptions {
         self
     }
 
-    /// Sets the Unix permission bits used when creating a new database file or
-    /// compaction temp file (default: `0o600`).
+    /// Sets the Unix permission bits used when creating a new database file
+    /// (default: `0o600`). Compaction preserves the existing file's permissions.
     #[cfg(unix)]
     pub fn mode(mut self, mode: u32) -> Self {
         self.mode = mode;
@@ -262,18 +279,28 @@ impl OpenOptions {
             verify_same_inode(&file, &path, self.no_follow)?;
         }
 
+        #[cfg(not(unix))]
+        let io_read_lock = Mutex::new(());
+
         let initial_len = file.metadata()?.len();
         let newly_initialized = writable && initial_len == 0;
         if newly_initialized {
-            if let Err(err) = write_and_sync(&file, &FILE_HEADER) {
-                let _ = file.set_len(0);
+            if let Err(err) = write_and_sync(
+                &file,
+                &FILE_HEADER,
+                #[cfg(not(unix))]
+                &io_read_lock,
+            ) {
+                let _ = truncate_file(
+                    &file,
+                    0,
+                    #[cfg(not(unix))]
+                    &io_read_lock,
+                );
                 return Err(Error::Io(err));
             }
             sync_parent_dir(&path)?;
         }
-
-        #[cfg(not(unix))]
-        let io_read_lock = Mutex::new(());
 
         let file_arc = Arc::new(file);
         let mut index: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
@@ -325,6 +352,11 @@ impl OpenOptions {
                                 ScannedOp::Delete { key } => {
                                     apply_index_delete(&mut index, &mut live_data_bytes, &key);
                                 }
+                                ScannedOp::VersionFloor {
+                                    next_version: floor,
+                                } => {
+                                    next_version = next_version.max(floor);
+                                }
                             }
                         }
                         offset += bytes_read;
@@ -336,7 +368,12 @@ impl OpenOptions {
                         }
                         recovered_bytes = initial_len - offset;
                         if writable {
-                            file_arc.set_len(offset)?;
+                            truncate_file(
+                                &file_arc,
+                                offset,
+                                #[cfg(not(unix))]
+                                &io_read_lock,
+                            )?;
                             file_arc.sync_data()?;
                         }
                         valid_len = offset;
@@ -347,11 +384,15 @@ impl OpenOptions {
         }
 
         let state = EngineState {
+            #[cfg(unix)]
             file: file_arc,
+            #[cfg(not(unix))]
+            file: Some(file_arc),
             file_len: valid_len,
             index,
             live_data_bytes,
             next_version,
+            tail_corrupted: false,
         };
 
         Ok(Engine {
@@ -387,11 +428,17 @@ struct IndexEntry {
 
 #[derive(Debug)]
 struct EngineState {
+    #[cfg(unix)]
     file: Arc<File>,
+    #[cfg(not(unix))]
+    file: Option<Arc<File>>,
     file_len: u64,
     index: BTreeMap<Vec<u8>, IndexEntry>,
     live_data_bytes: u64,
     next_version: u64,
+    /// Set if a write failed AND its `set_len(pre_len)` rollback also failed.
+    /// Prevents subsequent appends from landing after un-rolled-back garbage.
+    tail_corrupted: bool,
 }
 
 impl EngineState {
@@ -402,6 +449,29 @@ impl EngineState {
     fn apply_delete(&mut self, key: &[u8]) {
         apply_index_delete(&mut self.index, &mut self.live_data_bytes, key);
     }
+
+    #[cfg(unix)]
+    fn file_clone(&self) -> Result<Arc<File>> {
+        Ok(Arc::clone(&self.file))
+    }
+
+    #[cfg(not(unix))]
+    fn file_clone(&self) -> Result<Arc<File>> {
+        self.file.as_ref().map(Arc::clone).ok_or_else(|| {
+            Error::Io(io::Error::other(
+                "database file handle is closed after a failed compaction recovery",
+            ))
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn file_ref(&self) -> Result<&File> {
+        self.file.as_deref().ok_or_else(|| {
+            Error::Io(io::Error::other(
+                "database file handle is closed after a failed compaction recovery",
+            ))
+        })
+    }
 }
 
 /// Thread-safe (`Send + Sync`) handle to a local append-only key-value database file.
@@ -410,13 +480,16 @@ pub struct Engine {
     path: PathBuf,
     writable: bool,
     /// Serializes all mutations (`set`, `delete`, `write_batch`, CAS, `compact`).
-    /// Lock order invariant: always acquire `write_lock` before `state.write()`.
-    /// Readers only acquire `state.read()` briefly and never acquire `write_lock`.
+    /// Lock order invariant: `write_lock` -> `state` -> `io_read_lock` (non-Unix).
+    /// Readers only acquire `state.read()` (and `io_read_lock` on non-Unix) and
+    /// never acquire `write_lock`.
     write_lock: Mutex<()>,
     state: RwLock<EngineState>,
     options: OpenOptions,
     recovered_bytes: u64,
-    /// Serializes `seek` + `read` pairs on non-Unix platforms where `pread` is unavailable.
+    /// Serializes all file cursor I/O (`seek`+`read`, `seek`+`write`+`sync`,
+    /// `set_len`) on non-Unix platforms where `pread` and `O_APPEND` truncation
+    /// semantics are unavailable.
     #[cfg(not(unix))]
     io_read_lock: Mutex<()>,
 }
@@ -424,8 +497,8 @@ pub struct Engine {
 impl Engine {
     /// Opens an existing database file for reading and appending, or creates and
     /// initializes a new one at `path` using default [`OpenOptions`]
-    /// (exclusive advisory lock, `0600` mode on Unix, `O_NOFOLLOW`, torn-tail
-    /// crash recovery).
+    /// (exclusive OS lock — advisory on Unix, mandatory on Windows — `0600`
+    /// mode on Unix, `O_NOFOLLOW`, torn-tail crash recovery).
     ///
     /// Existing non-empty files have their 8-byte header and frame checksums
     /// validated before any write is permitted. Parent directories are not
@@ -437,8 +510,8 @@ impl Engine {
     /// Opens an existing database file in read-only mode without creating it.
     ///
     /// Validates the 8-byte header and frame checksums on open and acquires a
-    /// shared advisory lock. Calling write methods on a read-only handle returns
-    /// [`Error::ReadOnly`].
+    /// shared OS lock (advisory on Unix, mandatory on Windows). Calling write
+    /// methods on a read-only handle returns [`Error::ReadOnly`].
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         OpenOptions::new().read_only(true).open(path)
     }
@@ -466,7 +539,12 @@ impl Engine {
     /// Returns storage and compaction metrics for this database.
     pub fn stats(&self) -> Stats {
         let state = self.read_state();
-        let live_bytes = FILE_HEADER_LEN as u64 + state.live_data_bytes;
+        let floor_bytes = if needs_version_floor(&state.index, state.next_version) {
+            VERSION_FLOOR_FRAME_BYTES
+        } else {
+            0
+        };
+        let live_bytes = FILE_HEADER_LEN as u64 + state.live_data_bytes + floor_bytes;
         Stats {
             live_keys: state.index.len(),
             file_bytes: state.file_len,
@@ -483,28 +561,44 @@ impl Engine {
 
     /// Returns the latest value for `key`, or `None` if never set or deleted.
     ///
-    /// Performs an in-memory index lookup followed by a single positional
-    /// `pread` outside any lock, so concurrent readers never block one another
-    /// or stall behind disk writes.
+    /// Performs an `O(log N)` in-memory index lookup followed by a single
+    /// `O(1)` positional read (lock-free `pread` outside any lock on Unix;
+    /// mutex-serialized on non-Unix platforms).
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         Ok(self.get_versioned(key)?.map(|v| v.value))
     }
 
     /// Returns the latest value and monotonically increasing version for `key`.
     pub fn get_versioned(&self, key: &[u8]) -> Result<Option<VersionedValue>> {
-        let (file, entry) = {
+        #[cfg(unix)]
+        {
+            let (file, entry) = {
+                let state = self.read_state();
+                let Some(&entry) = state.index.get(key) else {
+                    return Ok(None);
+                };
+                (state.file_clone()?, entry)
+            };
+
+            let value = self.read_value_at(&file, entry)?;
+            Ok(Some(VersionedValue {
+                value,
+                version: entry.version,
+            }))
+        }
+
+        #[cfg(not(unix))]
+        {
             let state = self.read_state();
             let Some(&entry) = state.index.get(key) else {
                 return Ok(None);
             };
-            (Arc::clone(&state.file), entry)
-        };
-
-        let value = self.read_value_at(&file, entry)?;
-        Ok(Some(VersionedValue {
-            value,
-            version: entry.version,
-        }))
+            let value = self.read_value_at(state.file_ref()?, entry)?;
+            Ok(Some(VersionedValue {
+                value,
+                version: entry.version,
+            }))
+        }
     }
 
     /// Returns all live keys in lexicographical byte order (pure in-memory).
@@ -531,27 +625,48 @@ impl Engine {
     /// Returns a point-in-time consistent snapshot of all `(key, VersionedValue)`
     /// pairs whose keys start with `prefix`, ordered lexicographically by key.
     pub fn scan_prefix_versioned(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, VersionedValue)>> {
-        let (file, entries): (Arc<File>, Vec<(Vec<u8>, IndexEntry)>) = {
-            let state = self.read_state();
-            let file = Arc::clone(&state.file);
-            let entries = prefix_range(&state.index, prefix)
-                .map(|(k, &e)| (k.clone(), e))
-                .collect();
-            (file, entries)
-        };
+        #[cfg(unix)]
+        {
+            let (file, entries): (Arc<File>, Vec<(Vec<u8>, IndexEntry)>) = {
+                let state = self.read_state();
+                let file = state.file_clone()?;
+                let entries = prefix_range(&state.index, prefix)
+                    .map(|(k, &e)| (k.clone(), e))
+                    .collect();
+                (file, entries)
+            };
 
-        let mut out = Vec::with_capacity(entries.len());
-        for (key, entry) in entries {
-            let value = self.read_value_at(&file, entry)?;
-            out.push((
-                key,
-                VersionedValue {
-                    value,
-                    version: entry.version,
-                },
-            ));
+            let mut out = Vec::with_capacity(entries.len());
+            for (key, entry) in entries {
+                let value = self.read_value_at(&file, entry)?;
+                out.push((
+                    key,
+                    VersionedValue {
+                        value,
+                        version: entry.version,
+                    },
+                ));
+            }
+            Ok(out)
         }
-        Ok(out)
+
+        #[cfg(not(unix))]
+        {
+            let state = self.read_state();
+            let file = state.file_ref()?;
+            let mut out = Vec::new();
+            for (key, &entry) in prefix_range(&state.index, prefix) {
+                let value = self.read_value_at(file, entry)?;
+                out.push((
+                    key.clone(),
+                    VersionedValue {
+                        value,
+                        version: entry.version,
+                    },
+                ));
+            }
+            Ok(out)
+        }
     }
 
     /// Persists `key -> value` by appending a CRC-32-checksummed `Set` frame.
@@ -592,6 +707,9 @@ impl Engine {
 
         let (file, pre_len, mut next_ver) = {
             let state = self.read_state();
+            if state.tail_corrupted {
+                return Err(tail_corrupted_error());
+            }
             for pre in &batch.preconditions {
                 let actual = state.index.get(&pre.key).map(|e| e.version);
                 if actual != pre.expected_version {
@@ -605,7 +723,7 @@ impl Engine {
             if batch.ops.is_empty() {
                 return Ok(());
             }
-            (Arc::clone(&state.file), state.file_len, state.next_version)
+            (state.file_clone()?, state.file_len, state.next_version)
         };
 
         let mut encode_ops = Vec::with_capacity(batch.ops.len());
@@ -613,10 +731,7 @@ impl Engine {
             match op {
                 BatchOp::Set { key, value } => {
                     let version = next_ver;
-                    next_ver = next_ver.checked_add(1).ok_or(Error::RecordTooLarge {
-                        field: "version",
-                        len: usize::MAX,
-                    })?;
+                    next_ver = next_ver.checked_add(1).ok_or(Error::VersionExhausted)?;
                     encode_ops.push(BatchEncodeOp::Set {
                         key,
                         value,
@@ -717,22 +832,46 @@ impl Engine {
         }
         let _guard = self.lock_writer();
 
-        let (file, current_entry) = {
-            let state = self.read_state();
-            (Arc::clone(&state.file), state.index.get(key).copied())
-        };
-
-        let matched = match (current_entry, expected_value) {
-            (None, None) => true,
-            (Some(entry), Some(expected)) => {
-                if u64::from(entry.val_len) != expected.len() as u64 {
-                    false
-                } else {
-                    let actual = self.read_value_at(&file, entry)?;
-                    actual.as_slice() == expected
-                }
+        let (matched, current_entry) = {
+            #[cfg(unix)]
+            {
+                let (file, current_entry) = {
+                    let state = self.read_state();
+                    (state.file_clone()?, state.index.get(key).copied())
+                };
+                let matched = match (current_entry, expected_value) {
+                    (None, None) => true,
+                    (Some(entry), Some(expected)) => {
+                        if u64::from(entry.val_len) != expected.len() as u64 {
+                            false
+                        } else {
+                            let actual = self.read_value_at(&file, entry)?;
+                            actual.as_slice() == expected
+                        }
+                    }
+                    _ => false,
+                };
+                (matched, current_entry)
             }
-            _ => false,
+
+            #[cfg(not(unix))]
+            {
+                let state = self.read_state();
+                let current_entry = state.index.get(key).copied();
+                let matched = match (current_entry, expected_value) {
+                    (None, None) => true,
+                    (Some(entry), Some(expected)) => {
+                        if u64::from(entry.val_len) != expected.len() as u64 {
+                            false
+                        } else {
+                            let actual = self.read_value_at(state.file_ref()?, entry)?;
+                            actual.as_slice() == expected
+                        }
+                    }
+                    _ => false,
+                };
+                (matched, current_entry)
+            }
         };
 
         if !matched {
@@ -757,30 +896,52 @@ impl Engine {
         }
     }
 
-    /// Rewrites only live keys into a new compacted database file in the same
-    /// directory, syncs it, acquires the exclusive lock on the new inode before
-    /// replacing the path via atomic rename, syncs the parent directory, and
-    /// swaps the active handle without blocking in-flight readers.
+    /// Rewrites only live keys (plus an optional `VersionFloor` frame when
+    /// needed to prevent version reuse across restarts) into a new compacted
+    /// database file in the target directory, syncs it, atomically replaces the
+    /// target file, syncs the parent directory on Unix, and swaps the active
+    /// handle (without blocking in-flight readers on Unix; briefly serialized
+    /// on non-Unix platforms).
     pub fn compact(&self) -> Result<CompactionReport> {
         if !self.writable {
             return Err(Error::ReadOnly);
         }
         let _guard = self.lock_writer();
+        self.compact_locked()
+    }
 
-        let (old_file, bytes_before, entries) = {
+    fn resolve_compaction_target(&self) -> Result<PathBuf> {
+        if !self.options.no_follow {
+            Ok(fs::canonicalize(&self.path)?)
+        } else {
+            Ok(self.path.clone())
+        }
+    }
+
+    #[cfg(unix)]
+    fn compact_locked(&self) -> Result<CompactionReport> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let target_path = self.resolve_compaction_target()?;
+        let (old_file, bytes_before, entries, next_version) = {
             let state = self.read_state();
             let entries: Vec<(Vec<u8>, IndexEntry)> =
                 state.index.iter().map(|(k, &e)| (k.clone(), e)).collect();
-            (Arc::clone(&state.file), state.file_len, entries)
+            (
+                state.file_clone()?,
+                state.file_len,
+                entries,
+                state.next_version,
+            )
         };
 
-        let temp_path = compaction_temp_path(&self.path);
-        let temp_file =
-            create_temp_file(&temp_path, self.options.no_follow, self.options.unix_mode())?;
+        let preserved_mode = old_file.metadata()?.permissions().mode() & 0o777;
+        let (temp_path, temp_file) =
+            create_compaction_temp_file(&target_path, self.options.no_follow, DEFAULT_UNIX_MODE)?;
 
         // Acquire the exclusive lock on the new inode BEFORE renaming it over
-        // `self.path` so no competing process can ever observe an unlocked inode
-        // at `self.path` across the atomic rename.
+        // `target_path` so no competing process can ever observe an unlocked
+        // inode at `target_path` across the atomic rename.
         if self.options.lock {
             match temp_file.try_lock() {
                 Ok(()) => {}
@@ -796,30 +957,11 @@ impl Engine {
         }
 
         let build_result: Result<(BTreeMap<Vec<u8>, IndexEntry>, u64, u64)> = (|| {
-            let mut writer = BufWriter::new(&temp_file);
-            writer.write_all(&FILE_HEADER)?;
-            let mut new_offset = FILE_HEADER_LEN as u64;
-            let mut new_index = BTreeMap::new();
-            let mut new_live_data_bytes = 0u64;
-
-            for (key, old_entry) in &entries {
-                let value = self.read_value_at(&old_file, *old_entry)?;
-                let encoded = encode_set(key, &value, old_entry.version)?;
-                writer.write_all(&encoded.bytes)?;
-                let new_entry = IndexEntry {
-                    val_offset: new_offset + encoded.val_rel_offset,
-                    val_len: encoded.val_len,
-                    version: old_entry.version,
-                    live_frame_bytes: encoded.live_frame_bytes,
-                };
-                new_offset += encoded.bytes.len() as u64;
-                new_live_data_bytes += new_entry.live_frame_bytes;
-                new_index.insert(key.clone(), new_entry);
-            }
-
-            writer.flush()?;
-            temp_file.sync_data()?;
-            Ok((new_index, new_offset, new_live_data_bytes))
+            let res = self.write_compacted_file(&temp_file, &entries, next_version, |entry| {
+                self.read_value_at(&old_file, entry)
+            })?;
+            temp_file.set_permissions(fs::Permissions::from_mode(preserved_mode))?;
+            Ok(res)
         })();
 
         let (new_index, bytes_after, new_live_data_bytes) = match build_result {
@@ -830,12 +972,15 @@ impl Engine {
             }
         };
 
-        if let Err(err) = fs::rename(&temp_path, &self.path) {
+        if let Err(err) = fs::rename(&temp_path, &target_path) {
             let _ = fs::remove_file(&temp_path);
             return Err(Error::Io(err));
         }
-        sync_parent_dir(&self.path)?;
 
+        // Swap in-memory state IMMEDIATELY after `fs::rename` succeeds so that
+        // a failure in `sync_parent_dir` never drops `temp_file` (releasing the
+        // lock on the live file) or leaves `Engine` writing to the unlinked old
+        // inode.
         let live_keys = new_index.len();
         {
             let mut state = self.write_state();
@@ -843,7 +988,10 @@ impl Engine {
             state.file_len = bytes_after;
             state.index = new_index;
             state.live_data_bytes = new_live_data_bytes;
+            state.tail_corrupted = false;
         }
+
+        sync_parent_dir(&target_path)?;
 
         Ok(CompactionReport {
             live_keys,
@@ -852,15 +1000,121 @@ impl Engine {
         })
     }
 
+    #[cfg(not(unix))]
+    fn compact_locked(&self) -> Result<CompactionReport> {
+        let target_path = self.resolve_compaction_target()?;
+        let (bytes_before, entries, next_version) = {
+            let state = self.read_state();
+            let _ = state.file_ref()?;
+            let entries: Vec<(Vec<u8>, IndexEntry)> =
+                state.index.iter().map(|(k, &e)| (k.clone(), e)).collect();
+            (state.file_len, entries, state.next_version)
+        };
+
+        let (temp_path, temp_file) =
+            create_compaction_temp_file(&target_path, self.options.no_follow, 0)?;
+
+        let build_result = self.write_compacted_file(&temp_file, &entries, next_version, |entry| {
+            let state = self.read_state();
+            self.read_value_at(state.file_ref()?, entry)
+        });
+
+        // Close the temp file handle BEFORE renaming or removing on Windows.
+        drop(temp_file);
+
+        let (new_index, bytes_after, new_live_data_bytes) = match build_result {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(err);
+            }
+        };
+
+        // Acquire `state.write()` so zero concurrent readers hold references to
+        // `state.file`, then drop the old handle (releasing its Windows handle
+        // and `LockFileEx` lock) before renaming over `target_path`.
+        let mut state = self.write_state();
+        drop(state.file.take());
+
+        if let Err(err) = fs::rename(&temp_path, &target_path) {
+            let _ = fs::remove_file(&temp_path);
+            if let Ok(reopened) = reopen_and_lock_non_unix(&target_path, self.options) {
+                state.file = Some(Arc::new(reopened));
+            }
+            return Err(Error::Io(err));
+        }
+
+        let new_file = reopen_and_lock_non_unix(&target_path, self.options)?;
+        let live_keys = new_index.len();
+        state.file = Some(Arc::new(new_file));
+        state.file_len = bytes_after;
+        state.index = new_index;
+        state.live_data_bytes = new_live_data_bytes;
+        state.tail_corrupted = false;
+        drop(state);
+
+        sync_parent_dir(&target_path)?;
+
+        Ok(CompactionReport {
+            live_keys,
+            bytes_before,
+            bytes_after,
+        })
+    }
+
+    fn write_compacted_file<F>(
+        &self,
+        temp_file: &File,
+        entries: &[(Vec<u8>, IndexEntry)],
+        next_version: u64,
+        mut read_value: F,
+    ) -> Result<(BTreeMap<Vec<u8>, IndexEntry>, u64, u64)>
+    where
+        F: FnMut(IndexEntry) -> Result<Vec<u8>>,
+    {
+        let mut writer = BufWriter::new(temp_file);
+        writer.write_all(&FILE_HEADER)?;
+        let mut new_offset = FILE_HEADER_LEN as u64;
+        let mut new_index = BTreeMap::new();
+        let mut new_live_data_bytes = 0u64;
+        let mut max_live_version = 0u64;
+
+        for (key, old_entry) in entries {
+            let value = read_value(*old_entry)?;
+            let encoded = encode_set(key, &value, old_entry.version)?;
+            writer.write_all(&encoded.bytes)?;
+            let new_entry = IndexEntry {
+                val_offset: new_offset + encoded.val_rel_offset,
+                val_len: encoded.val_len,
+                version: old_entry.version,
+                live_frame_bytes: encoded.live_frame_bytes,
+            };
+            new_offset += encoded.bytes.len() as u64;
+            new_live_data_bytes += new_entry.live_frame_bytes;
+            max_live_version = max_live_version.max(old_entry.version);
+            new_index.insert(key.clone(), new_entry);
+        }
+
+        if next_version > max_live_version.saturating_add(1) {
+            let floor_frame = encode_version_floor(next_version);
+            writer.write_all(&floor_frame)?;
+            new_offset += floor_frame.len() as u64;
+        }
+
+        writer.flush()?;
+        temp_file.sync_data()?;
+        Ok((new_index, new_offset, new_live_data_bytes))
+    }
+
     fn append_set_locked(&self, key: &[u8], value: &[u8]) -> Result<u64> {
         let (file, pre_len, version) = {
             let state = self.read_state();
-            (Arc::clone(&state.file), state.file_len, state.next_version)
+            if state.tail_corrupted {
+                return Err(tail_corrupted_error());
+            }
+            (state.file_clone()?, state.file_len, state.next_version)
         };
-        let next_version = version.checked_add(1).ok_or(Error::RecordTooLarge {
-            field: "version",
-            len: usize::MAX,
-        })?;
+        let next_version = version.checked_add(1).ok_or(Error::VersionExhausted)?;
         let encoded = encode_set(key, value, version)?;
         self.append_bytes_locked(&file, pre_len, &encoded.bytes)?;
 
@@ -880,7 +1134,10 @@ impl Engine {
     fn append_delete_locked(&self, key: &[u8]) -> Result<()> {
         let (file, pre_len) = {
             let state = self.read_state();
-            (Arc::clone(&state.file), state.file_len)
+            if state.tail_corrupted {
+                return Err(tail_corrupted_error());
+            }
+            (state.file_clone()?, state.file_len)
         };
         let encoded = encode_delete(key)?;
         self.append_bytes_locked(&file, pre_len, &encoded)?;
@@ -891,12 +1148,27 @@ impl Engine {
         Ok(())
     }
 
-    /// Appends `bytes` to `file` and calls `sync_data()`. On failure, performs a
-    /// best-effort rollback to `pre_len` so partial or un-synced bytes are not
-    /// left at EOF. Must be called while holding `self.write_lock`.
+    /// Appends `bytes` to `file` and calls `sync_data()`. On failure, attempts
+    /// to roll back EOF to `pre_len`; if rollback also fails, poisons
+    /// `state.tail_corrupted` so subsequent writes fail cleanly rather than
+    /// appending after un-rolled-back garbage. Must hold `self.write_lock`.
     fn append_bytes_locked(&self, file: &File, pre_len: u64, bytes: &[u8]) -> Result<()> {
-        if let Err(err) = write_and_sync(file, bytes) {
-            let _ = file.set_len(pre_len);
+        if let Err(err) = write_and_sync(
+            file,
+            bytes,
+            #[cfg(not(unix))]
+            &self.io_read_lock,
+        ) {
+            if truncate_file(
+                file,
+                pre_len,
+                #[cfg(not(unix))]
+                &self.io_read_lock,
+            )
+            .is_err()
+            {
+                self.write_state().tail_corrupted = true;
+            }
             return Err(Error::Io(err));
         }
         Ok(())
@@ -938,6 +1210,17 @@ impl Engine {
     fn write_state(&self) -> std::sync::RwLockWriteGuard<'_, EngineState> {
         self.state.write().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+fn tail_corrupted_error() -> Error {
+    Error::Io(io::Error::other(
+        "database tail could not be rolled back after a failed write; reopen or compact to recover",
+    ))
+}
+
+fn needs_version_floor(index: &BTreeMap<Vec<u8>, IndexEntry>, next_version: u64) -> bool {
+    let max_live_version = index.values().map(|e| e.version).max().unwrap_or(0);
+    next_version > max_live_version.saturating_add(1)
 }
 
 fn apply_index_set(
@@ -991,9 +1274,43 @@ fn prefix_range<'a>(
     Box::new(index.range((start, end)))
 }
 
+#[cfg(unix)]
 fn write_and_sync(mut file: &File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_data()
+}
+
+#[cfg(not(unix))]
+fn write_and_sync(mut file: &File, bytes: &[u8], io_lock: &Mutex<()>) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    file.seek(SeekFrom::End(0))?;
+    file.write_all(bytes)?;
+    file.sync_data()
+}
+
+#[cfg(unix)]
+fn truncate_file(file: &File, len: u64) -> io::Result<()> {
+    file.set_len(len)
+}
+
+#[cfg(not(unix))]
+fn truncate_file(file: &File, len: u64, io_lock: &Mutex<()>) -> io::Result<()> {
+    let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    file.set_len(len)
+}
+
+#[cfg(not(unix))]
+fn reopen_and_lock_non_unix(path: &Path, options: OpenOptions) -> Result<File> {
+    let file = open_db_file(path, true, options.no_follow, 0)?;
+    if options.lock {
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(Error::Locked),
+            Err(TryLockError::Error(err)) => return Err(Error::Io(err)),
+        }
+    }
+    Ok(file)
 }
 
 /// Platform-specific `O_NOFOLLOW` constant (pure `std`, zero `libc` dependency).
@@ -1076,7 +1393,14 @@ fn open_db_file(path: &Path, writable: bool, no_follow: bool, _unix_mode: u32) -
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     if writable {
+        #[cfg(unix)]
         opts.create(true).append(true);
+        // On Windows, `append(true)` omits `FILE_WRITE_DATA`, causing
+        // `File::set_len()` to fail with `ERROR_ACCESS_DENIED`. Use
+        // `write(true)` instead and serialize `SeekFrom::End(0)` writes under
+        // `io_read_lock`.
+        #[cfg(not(unix))]
+        opts.create(true).write(true);
     }
 
     #[cfg(unix)]
@@ -1117,32 +1441,69 @@ fn open_db_file(path: &Path, writable: bool, no_follow: bool, _unix_mode: u32) -
 
 fn create_temp_file(path: &Path, _no_follow: bool, _unix_mode: u32) -> Result<File> {
     let mut opts = fs::OpenOptions::new();
-    // Open with `append(true)` + `read(true)` + `create_new(true)` so the exact
-    // same handle serves both sequential writes during compaction and future
-    // appends/preads after the atomic swap without reopening by path.
-    opts.create_new(true).read(true).append(true);
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // Open with `append(true)` + `read(true)` + `create_new(true)` so the exact
+        // same handle serves both sequential writes during compaction and future
+        // appends/preads after the atomic swap without reopening by path.
+        opts.create_new(true).read(true).append(true);
         opts.mode(_unix_mode);
         if _no_follow && let Some(flag) = unix_o_nofollow() {
             opts.custom_flags(flag);
         }
     }
 
+    #[cfg(not(unix))]
+    {
+        opts.create_new(true).read(true).write(true);
+    }
+
     Ok(opts.open(path)?)
+}
+
+fn create_compaction_temp_file(
+    target_path: &Path,
+    no_follow: bool,
+    unix_mode: u32,
+) -> Result<(PathBuf, File)> {
+    create_compaction_temp_file_with(|| compaction_temp_path(target_path), no_follow, unix_mode)
+}
+
+fn create_compaction_temp_file_with<F>(
+    mut next_path: F,
+    no_follow: bool,
+    unix_mode: u32,
+) -> Result<(PathBuf, File)>
+where
+    F: FnMut() -> PathBuf,
+{
+    for _ in 0..MAX_TEMP_FILE_ATTEMPTS {
+        let temp_path = next_path();
+        match create_temp_file(&temp_path, no_follow, unix_mode) {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(Error::Io(ref err)) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(Error::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique compaction temp file after retries",
+    )))
 }
 
 fn compaction_temp_path(db_path: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let mut file_name = db_path
         .file_name()
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| "db".into());
-    file_name.push(format!(".compact.{pid}.{seq}.tmp"));
+    file_name.push(format!(".compact.{pid}.{nanos:x}.{seq}.tmp"));
     db_path.with_file_name(file_name)
 }
 
@@ -1236,5 +1597,97 @@ impl Read for PositionalReader<'_> {
             .checked_add(n as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file offset overflow"))?;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_compaction_temp_file_retries_on_already_exists() {
+        let dir = std::env::temp_dir().join(format!(
+            "db-engine-temp-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let existing = dir.join("collide.tmp");
+        fs::write(&existing, b"stale").unwrap();
+        let fresh = dir.join("fresh.tmp");
+
+        let mut attempts = 0usize;
+        let (chosen, file) = create_compaction_temp_file_with(
+            || {
+                attempts += 1;
+                if attempts <= 3 {
+                    existing.clone()
+                } else {
+                    fresh.clone()
+                }
+            },
+            true,
+            0o600,
+        )
+        .unwrap();
+        drop(file);
+        assert_eq!(attempts, 4);
+        assert_eq!(chosen, fresh);
+        assert!(fresh.exists());
+
+        // Exhausting all 64 attempts returns AlreadyExists cleanly.
+        let mut exhaust_attempts = 0usize;
+        let err = create_compaction_temp_file_with(
+            || {
+                exhaust_attempts += 1;
+                existing.clone()
+            },
+            true,
+            0o600,
+        )
+        .unwrap_err();
+        assert_eq!(exhaust_attempts, MAX_TEMP_FILE_ATTEMPTS);
+        assert!(matches!(
+            err,
+            Error::Io(ref io_err) if io_err.kind() == io::ErrorKind::AlreadyExists
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tail_corrupted_flag_blocks_writes_until_compacted() {
+        let path = std::env::temp_dir().join(format!(
+            "db-engine-tail-corrupt-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_file(&path);
+
+        let engine = Engine::open(&path).unwrap();
+        engine.set(b"k1", b"v1").unwrap();
+
+        // Simulate failed write + failed set_len rollback.
+        engine.write_state().tail_corrupted = true;
+
+        assert!(matches!(engine.set(b"k2", b"v2"), Err(Error::Io(_))));
+        assert!(matches!(engine.delete(b"k1"), Err(Error::Io(_))));
+        let mut batch = WriteBatch::new();
+        batch.set(b"k3", b"v3");
+        assert!(matches!(engine.write_batch(&batch), Err(Error::Io(_))));
+
+        // Compaction rewrites only verified live entries and clears tail_corrupted.
+        engine.compact().unwrap();
+        engine.set(b"k2", b"v2").unwrap();
+        assert_eq!(engine.get(b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(engine.get(b"k2").unwrap(), Some(b"v2".to_vec()));
+
+        drop(engine);
+        let _ = fs::remove_file(&path);
     }
 }

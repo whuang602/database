@@ -66,10 +66,13 @@ fn round_trip_set_delete_and_batch_frames() {
     ])
     .unwrap();
 
+    let vf1 = encode_version_floor(42);
+
     stream.extend_from_slice(&s1.bytes);
     stream.extend_from_slice(&s2.bytes);
     stream.extend_from_slice(&d1);
     stream.extend_from_slice(&b1.bytes);
+    stream.extend_from_slice(&vf1);
 
     let total = stream.len() as u64;
     let mut cursor = Cursor::new(&stream);
@@ -169,6 +172,16 @@ fn round_trip_set_delete_and_batch_frames() {
     offset += bytes_read;
     consumed += bytes_read;
 
+    let FrameScan::Frame { ops, bytes_read } =
+        scan_frame(&mut cursor, offset, total - consumed).unwrap()
+    else {
+        panic!("expected valid version floor frame");
+    };
+    assert_eq!(bytes_read, VERSION_FLOOR_FRAME_BYTES);
+    assert_eq!(ops, vec![ScannedOp::VersionFloor { next_version: 42 }]);
+    offset += bytes_read;
+    consumed += bytes_read;
+
     assert_eq!(
         scan_frame(&mut cursor, offset, total - consumed).unwrap(),
         FrameScan::Eof
@@ -177,34 +190,58 @@ fn round_trip_set_delete_and_batch_frames() {
 
 #[test]
 fn detects_torn_tail_variants() {
-    // 1. Truncated frame header
-    let truncated_hdr = vec![FRAME_SET, 1, 0];
-    let res = scan_frame(
-        &mut Cursor::new(&truncated_hdr),
-        8,
-        truncated_hdr.len() as u64,
-    )
-    .unwrap();
-    assert!(matches!(res, FrameScan::TornTail { .. }));
+    // 1. Truncated frame header (both <5B and 8B < 9B)
+    for truncated_hdr in [
+        vec![FRAME_SET, 1, 0],
+        vec![FRAME_SET, 1, 0, 0, 0, 0xaa, 0xbb, 0xcc],
+    ] {
+        let res = scan_frame(
+            &mut Cursor::new(&truncated_hdr),
+            8,
+            truncated_hdr.len() as u64,
+        )
+        .unwrap();
+        assert!(matches!(
+            res,
+            FrameScan::TornTail {
+                detail: "truncated frame header"
+            }
+        ));
+    }
 
-    // 2. Truncated payload / huge claimed length (no OOM)
-    let mut huge = vec![FRAME_SET];
-    huge.extend_from_slice(&u32::MAX.to_le_bytes());
+    // 2. Truncated payload with valid header_crc32 / huge claimed length (no OOM)
+    let mut huge = Vec::new();
+    push_frame_header(&mut huge, FRAME_SET, u32::MAX);
     huge.extend_from_slice(b"short");
     let res = scan_frame(&mut Cursor::new(&huge), 8, huge.len() as u64).unwrap();
-    assert!(matches!(res, FrameScan::TornTail { .. }));
+    assert!(matches!(
+        res,
+        FrameScan::TornTail {
+            detail: "truncated frame payload"
+        }
+    ));
 
     // 3. Truncated CRC (missing last byte of a real frame)
     let valid = encode_set(b"k", b"value", 1).unwrap().bytes;
     let short = &valid[..valid.len() - 1];
     let res = scan_frame(&mut Cursor::new(short), 8, short.len() as u64).unwrap();
-    assert!(matches!(res, FrameScan::TornTail { .. }));
+    assert!(matches!(
+        res,
+        FrameScan::TornTail {
+            detail: "truncated frame payload"
+        }
+    ));
 
-    // 4. Bit-flip on the final frame (reaches exact EOF) -> torn tail
+    // 4. Bit-flip on the final frame's payload (header valid, reaches exact EOF) -> torn tail
     let mut flipped = valid.clone();
     flipped[FRAME_HEADER_LEN + 2] ^= 0x01;
     let res = scan_frame(&mut Cursor::new(&flipped), 8, flipped.len() as u64).unwrap();
-    assert!(matches!(res, FrameScan::TornTail { .. }));
+    assert!(matches!(
+        res,
+        FrameScan::TornTail {
+            detail: "checksum mismatch at end of log"
+        }
+    ));
 
     // 5. All-zero tail (ext4/SD power-loss zero-filled allocation)
     let zeros = vec![0u8; 4096];
@@ -219,10 +256,11 @@ fn detects_torn_tail_variants() {
 
 #[test]
 fn rejects_mid_file_corruption_and_unknown_tags() {
-    let mut f1 = encode_set(b"k1", b"v1", 1).unwrap().bytes;
+    let f1_orig = encode_set(b"k1", b"v1", 1).unwrap().bytes;
     let f2 = encode_set(b"k2", b"v2", 2).unwrap().bytes;
 
-    // Flip a payload byte in f1 while f2 follows it -> mid-file corruption.
+    // 1. Flip a payload byte in f1 while f2 follows it -> mid-file corruption.
+    let mut f1 = f1_orig.clone();
     f1[FRAME_HEADER_LEN + 1] ^= 0x80;
     let mut stream = Vec::new();
     stream.extend_from_slice(&f1);
@@ -237,7 +275,40 @@ fn rejects_mid_file_corruption_and_unknown_tags() {
         }
     ));
 
-    // Unknown non-zero frame tag -> immediate hard error.
+    // 2. Flip a bit in mid-file f1's `payload_len` (making claimed length > remaining)
+    //    MUST fail header_crc32 as CorruptRecord and NEVER masquerade as TornTail.
+    let mut f1_bad_len = f1_orig.clone();
+    f1_bad_len[3] ^= 0x01;
+    let mut stream_bad_len = Vec::new();
+    stream_bad_len.extend_from_slice(&f1_bad_len);
+    stream_bad_len.extend_from_slice(&f2);
+    let err = scan_frame(
+        &mut Cursor::new(&stream_bad_len),
+        8,
+        stream_bad_len.len() as u64,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::CorruptRecord {
+            offset: 8,
+            detail: "frame header checksum mismatch"
+        }
+    ));
+
+    // 3. Flip a bit in f1's `header_crc32` (even as the sole/last frame) -> CorruptRecord.
+    let mut f1_bad_hcrc = f1_orig.clone();
+    f1_bad_hcrc[6] ^= 0x10;
+    let err = scan_frame(&mut Cursor::new(&f1_bad_hcrc), 8, f1_bad_hcrc.len() as u64).unwrap_err();
+    assert!(matches!(
+        err,
+        Error::CorruptRecord {
+            offset: 8,
+            detail: "frame header checksum mismatch"
+        }
+    ));
+
+    // 4. Unknown non-zero frame tag -> immediate hard error.
     let unknown = vec![0xFF, 0, 0, 0, 0, 0, 0, 0, 0];
     let err = scan_frame(&mut Cursor::new(&unknown), 17, unknown.len() as u64).unwrap_err();
     assert!(matches!(
@@ -248,7 +319,7 @@ fn rejects_mid_file_corruption_and_unknown_tags() {
         }
     ));
 
-    // Zero byte followed by non-zero data -> hard error (not an all-zero tail).
+    // 5. Zero byte followed by non-zero data -> hard error (not an all-zero tail).
     let mut zero_then_data = vec![0u8; 16];
     zero_then_data[10] = 0x42;
     let err = scan_frame(
@@ -265,11 +336,11 @@ fn rejects_mid_file_corruption_and_unknown_tags() {
         }
     ));
 
-    // Valid CRC over structurally malformed payload (version == 0) -> hard error even at EOF.
+    // 6. Valid header & payload CRCs over structurally malformed payload (version == 0)
+    //    -> hard error even at EOF.
     let mut bad_ver = Vec::new();
     let payload_len = (SET_SUBHEADER_LEN + 1 + 1) as u32;
-    bad_ver.push(FRAME_SET);
-    bad_ver.extend_from_slice(&payload_len.to_le_bytes());
+    push_frame_header(&mut bad_ver, FRAME_SET, payload_len);
     bad_ver.extend_from_slice(&0u64.to_le_bytes()); // invalid version 0
     bad_ver.extend_from_slice(&1u32.to_le_bytes());
     bad_ver.extend_from_slice(&1u32.to_le_bytes());
@@ -282,6 +353,21 @@ fn rejects_mid_file_corruption_and_unknown_tags() {
         Error::CorruptRecord {
             offset: 8,
             detail: "invalid zero version in set record"
+        }
+    ));
+
+    // 7. Valid CRCs over VersionFloor(0) -> hard error.
+    let mut bad_floor = Vec::new();
+    push_frame_header(&mut bad_floor, FRAME_VERSION_FLOOR, 8);
+    bad_floor.extend_from_slice(&0u64.to_le_bytes());
+    let c = crc32(&bad_floor);
+    bad_floor.extend_from_slice(&c.to_le_bytes());
+    let err = scan_frame(&mut Cursor::new(&bad_floor), 8, bad_floor.len() as u64).unwrap_err();
+    assert!(matches!(
+        err,
+        Error::CorruptRecord {
+            offset: 8,
+            detail: "invalid zero version floor"
         }
     ));
 }

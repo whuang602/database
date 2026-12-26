@@ -30,6 +30,9 @@ pub enum Error {
         expected: Option<u64>,
         actual: Option<u64>,
     },
+    /// The 64-bit monotonic key version counter has reached `u64::MAX` and
+    /// cannot allocate another version.
+    VersionExhausted,
 }
 
 impl fmt::Display for Error {
@@ -68,6 +71,7 @@ impl fmt::Display for Error {
                 "version conflict for key {:?}: expected {expected:?}, actual {actual:?}",
                 String::from_utf8_lossy(key)
             ),
+            Error::VersionExhausted => write!(f, "version counter exhausted (reached u64::MAX)"),
         }
     }
 }
@@ -82,7 +86,8 @@ impl std::error::Error for Error {
             | Error::UnsupportedVersion { .. }
             | Error::RecordTooLarge { .. }
             | Error::CorruptRecord { .. }
-            | Error::VersionConflict { .. } => None,
+            | Error::VersionConflict { .. }
+            | Error::VersionExhausted => None,
         }
     }
 }

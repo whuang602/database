@@ -179,30 +179,48 @@ fn golden_v2_on_disk_wire_format() {
     assert_eq!(&bytes[..8], EXPECTED_HEADER);
 
     // Frame 1: Set("k", "val", version=1)
-    // tag=0x01, payload_len=16+1+3=20, version=1, key_len=1, val_len=3, "k", "val", crc32(4B)
-    let set_frame_end = 8 + 1 + 4 + 20 + 4;
+    // tag=0x01, payload_len=16+1+3=20, header_crc32(4B), version=1, key_len=1, val_len=3, "k", "val", payload_crc32(4B)
+    let set_frame_end = 8 + 9 + 20 + 4;
     assert_eq!(bytes[8], 0x01);
     assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 20);
-    assert_eq!(u64::from_le_bytes(bytes[13..21].try_into().unwrap()), 1);
-    assert_eq!(u32::from_le_bytes(bytes[21..25].try_into().unwrap()), 1);
-    assert_eq!(u32::from_le_bytes(bytes[25..29].try_into().unwrap()), 3);
-    assert_eq!(&bytes[29..33], b"kval");
+    assert_ne!(u32::from_le_bytes(bytes[13..17].try_into().unwrap()), 0);
+    assert_eq!(u64::from_le_bytes(bytes[17..25].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(bytes[25..29].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(bytes[29..33].try_into().unwrap()), 3);
+    assert_eq!(&bytes[33..37], b"kval");
 
     // Frame 2: Delete("k")
-    // tag=0x02, payload_len=4+1=5, key_len=1, "k", crc32(4B)
+    // tag=0x02, payload_len=4+1=5, header_crc32(4B), key_len=1, "k", payload_crc32(4B)
     let del_start = set_frame_end;
-    let del_end = del_start + 1 + 4 + 5 + 4;
+    let del_end = del_start + 9 + 5 + 4;
     assert_eq!(bytes[del_start], 0x02);
     assert_eq!(
         u32::from_le_bytes(bytes[del_start + 1..del_start + 5].try_into().unwrap()),
         5
     );
-    assert_eq!(
+    assert_ne!(
         u32::from_le_bytes(bytes[del_start + 5..del_start + 9].try_into().unwrap()),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(bytes[del_start + 9..del_start + 13].try_into().unwrap()),
         1
     );
-    assert_eq!(bytes[del_start + 9], b'k');
+    assert_eq!(bytes[del_start + 13], b'k');
     assert_eq!(bytes.len(), del_end);
+
+    // Compacting after deleting the max-versioned key emits a VersionFloor(2) frame.
+    let engine = Engine::open(tmp.path()).unwrap();
+    engine.compact().unwrap();
+    drop(engine);
+
+    let compacted = fs::read(tmp.path()).unwrap();
+    assert_eq!(&compacted[..8], EXPECTED_HEADER);
+    // tag=0x04, payload_len=8, header_crc32(4B), next_version=2(8B), payload_crc32(4B)
+    assert_eq!(compacted.len(), 8 + 9 + 8 + 4);
+    assert_eq!(compacted[8], 0x04);
+    assert_eq!(u32::from_le_bytes(compacted[9..13].try_into().unwrap()), 8);
+    assert_eq!(u64::from_le_bytes(compacted[17..25].try_into().unwrap()), 2);
 }
 
 #[test]
@@ -636,16 +654,22 @@ fn file_locking_permissions_and_symlink_protection() {
             Err(Error::Locked)
         ));
 
-        // Explicit lock(false) opt-out can inspect without locking.
-        let unlocked = OpenOptions::new()
-            .read_only(true)
-            .lock(false)
-            .open(tmp.path())
-            .unwrap();
-        assert_eq!(
-            unlocked.get(b"secret").unwrap(),
-            Some(b"top-secret".to_vec())
-        );
+        // On Unix, file locks are advisory so an explicit `lock(false)` opt-out
+        // can inspect the file while `rw` holds an exclusive lock. On Windows,
+        // `LockFileEx` is mandatory locking so unlocked reads fail with
+        // `ERROR_LOCK_VIOLATION`.
+        #[cfg(unix)]
+        {
+            let unlocked = OpenOptions::new()
+                .read_only(true)
+                .lock(false)
+                .open(tmp.path())
+                .unwrap();
+            assert_eq!(
+                unlocked.get(b"secret").unwrap(),
+                Some(b"top-secret".to_vec())
+            );
+        }
 
         #[cfg(unix)]
         {
@@ -1029,6 +1053,331 @@ fn error_display_and_engine_debug() {
         .to_string()
         .contains("version conflict")
     );
+    assert!(
+        Error::VersionExhausted
+            .to_string()
+            .contains("version counter exhausted")
+    );
     assert!(Error::ReadOnly.source().is_none());
     assert!(Error::Locked.source().is_none());
+    assert!(Error::VersionExhausted.source().is_none());
+}
+
+fn test_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[test]
+fn mid_file_payload_len_and_header_crc_bit_flips_are_never_truncated() {
+    let tmp = TempDb::new("mid-len-flip");
+    {
+        let engine = Engine::open(tmp.path()).unwrap();
+        for i in 0..10u32 {
+            engine
+                .set(format!("key:{i:02}").as_bytes(), b"payload-value")
+                .unwrap();
+        }
+    }
+    let original = fs::read(tmp.path()).unwrap();
+
+    // Flip EVERY single bit across Frame 1's `payload_len` (bytes 9..13) and
+    // `header_crc32` (bytes 13..17). Every single one MUST be rejected with
+    // `frame header checksum mismatch` and MUST NOT truncate the file.
+    for byte_idx in 9..17 {
+        for bit in 0..8u8 {
+            let mut mutated = original.clone();
+            mutated[byte_idx] ^= 1 << bit;
+            fs::write(tmp.path(), &mutated).unwrap();
+
+            let rw_err = Engine::open(tmp.path()).unwrap_err();
+            assert!(
+                matches!(
+                    rw_err,
+                    Error::CorruptRecord {
+                        offset: 8,
+                        detail: "frame header checksum mismatch"
+                    }
+                ),
+                "byte {byte_idx} bit {bit} expected header checksum mismatch, got {rw_err:?}"
+            );
+            assert_eq!(
+                fs::read(tmp.path()).unwrap(),
+                mutated,
+                "writable open must not truncate on header CRC mismatch"
+            );
+
+            let ro_err = Engine::open_read_only(tmp.path()).unwrap_err();
+            assert!(matches!(
+                ro_err,
+                Error::CorruptRecord {
+                    offset: 8,
+                    detail: "frame header checksum mismatch"
+                }
+            ));
+        }
+    }
+}
+
+#[test]
+fn version_floor_prevents_aba_across_delete_compact_and_reopen() {
+    let tmp = TempDb::new("version-floor-aba");
+
+    // Case 1: delete the highest-versioned key, compact, reopen -> version must not regress.
+    let v_deleted;
+    {
+        let engine = Engine::open(tmp.path()).unwrap();
+        let v1 = engine.set_versioned(b"keep", b"1").unwrap();
+        v_deleted = engine.set_versioned(b"ephemeral", b"2").unwrap();
+        assert!(v_deleted > v1);
+        engine.delete(b"ephemeral").unwrap();
+
+        let stats_before = engine.stats();
+        let report = engine.compact().unwrap();
+        assert_eq!(stats_before.live_bytes, report.bytes_after);
+        assert_eq!(engine.stats().dead_bytes, 0);
+        assert_eq!(engine.stats().file_bytes, report.bytes_after);
+    }
+
+    {
+        let engine = Engine::open(tmp.path()).unwrap();
+        // Re-inserting `ephemeral` must receive a strictly higher version (no ABA).
+        let v_reborn = engine.set_versioned(b"ephemeral", b"3").unwrap();
+        assert!(
+            v_reborn > v_deleted,
+            "expected version > {v_deleted}, got {v_reborn}"
+        );
+
+        // Stale CAS using the pre-delete version must conflict.
+        assert_eq!(
+            engine
+                .set_if_version(b"ephemeral", Some(v_deleted), b"stale")
+                .unwrap(),
+            CasOutcome::Conflict {
+                current_version: Some(v_reborn)
+            }
+        );
+
+        // Case 2: delete ALL keys, compact, reopen -> next_version must NOT reset to 1.
+        engine.delete(b"keep").unwrap();
+        engine.delete(b"ephemeral").unwrap();
+        let report = engine.compact().unwrap();
+        assert_eq!(report.live_keys, 0);
+        assert_eq!(engine.stats().dead_bytes, 0);
+    }
+
+    {
+        let engine = Engine::open(tmp.path()).unwrap();
+        let v_after_empty = engine.set_versioned(b"fresh", b"v").unwrap();
+        assert!(
+            v_after_empty > v_deleted + 1,
+            "version counter must not reset after empty compaction (got {v_after_empty})"
+        );
+        // Now that a live key holds the highest version, compaction omits VersionFloor.
+        let stats_before = engine.stats();
+        let report = engine.compact().unwrap();
+        assert_eq!(stats_before.live_bytes, report.bytes_after);
+        assert_eq!(engine.stats().dead_bytes, 0);
+    }
+}
+
+#[test]
+fn version_exhaustion_returns_version_exhausted_atomically() {
+    let tmp = TempDb::new("version-exhausted");
+
+    // Craft a valid Format v2 file containing one Set frame at version = u64::MAX - 2.
+    let mut frame = Vec::new();
+    let payload_len = (16 + 1 + 1) as u32;
+    frame.push(0x01); // FRAME_SET
+    frame.extend_from_slice(&payload_len.to_le_bytes());
+    let header_crc = test_crc32(&frame);
+    frame.extend_from_slice(&header_crc.to_le_bytes());
+    frame.extend_from_slice(&(u64::MAX - 2).to_le_bytes());
+    frame.extend_from_slice(&1u32.to_le_bytes());
+    frame.extend_from_slice(&1u32.to_le_bytes());
+    frame.extend_from_slice(b"kv");
+    let payload_crc = test_crc32(&frame);
+    frame.extend_from_slice(&payload_crc.to_le_bytes());
+
+    let mut file_bytes = EXPECTED_HEADER.to_vec();
+    file_bytes.extend_from_slice(&frame);
+    fs::write(tmp.path(), &file_bytes).unwrap();
+
+    {
+        let engine = Engine::open(tmp.path()).unwrap();
+        // Assigning u64::MAX - 1 succeeds (next_version becomes u64::MAX).
+        let v = engine.set_versioned(b"a", b"1").unwrap();
+        assert_eq!(v, u64::MAX - 1);
+
+        // Next single set fails cleanly with VersionExhausted.
+        let len_before = fs::metadata(tmp.path()).unwrap().len();
+        assert!(matches!(
+            engine.set(b"b", b"2"),
+            Err(Error::VersionExhausted)
+        ));
+        assert_eq!(fs::metadata(tmp.path()).unwrap().len(), len_before);
+
+        // Multi-op batch also fails atomically without writing anything.
+        let mut batch = WriteBatch::new();
+        batch.delete(b"a").set(b"b", b"2");
+        assert!(matches!(
+            engine.write_batch(&batch),
+            Err(Error::VersionExhausted)
+        ));
+        assert_eq!(engine.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(fs::metadata(tmp.path()).unwrap().len(), len_before);
+
+        // Delete + compact still succeeds and preserves exhaustion via VersionFloor(u64::MAX).
+        engine.delete(b"a").unwrap();
+        engine.delete(b"k").unwrap();
+        engine.compact().unwrap();
+    }
+
+    let reopened = Engine::open(tmp.path()).unwrap();
+    assert!(matches!(
+        reopened.set(b"c", b"3"),
+        Err(Error::VersionExhausted)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn compact_preserves_existing_file_permissions_on_unix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDb::new("compact-perms");
+    {
+        let engine = Engine::open(tmp.path()).unwrap();
+        engine.set(b"k", b"v1").unwrap();
+        engine.set(b"k", b"v2").unwrap();
+    }
+
+    for custom_mode in [0o640u32, 0o644u32] {
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(custom_mode)).unwrap();
+
+        // Reopen with default options (default mode is 0o600) and compact.
+        let engine = Engine::open(tmp.path()).unwrap();
+        engine.set(b"k", b"v3").unwrap();
+        engine.compact().unwrap();
+        drop(engine);
+
+        let actual_mode = fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            actual_mode, custom_mode,
+            "compact() must preserve existing file mode {custom_mode:o}, got {actual_mode:o}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn compact_preserves_symlink_when_no_follow_false() {
+    let base = std::env::temp_dir().join(format!(
+        "db-engine-symlink-compact-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let target_dir = base.join("real");
+    let link_dir = base.join("links");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&link_dir).unwrap();
+
+    let target_path = target_dir.join("target.db");
+    let link_path = link_dir.join("link.db");
+
+    {
+        let seed = Engine::open(&target_path).unwrap();
+        for i in 0..20u32 {
+            seed.set(b"hot", format!("val-{i}-{}", "x".repeat(128)).as_bytes())
+                .unwrap();
+        }
+    }
+    let size_before = fs::metadata(&target_path).unwrap().len();
+    std::os::unix::fs::symlink(&target_path, &link_path).unwrap();
+
+    {
+        let engine = OpenOptions::new()
+            .no_follow(false)
+            .open(&link_path)
+            .unwrap();
+        let report = engine.compact().unwrap();
+        assert!(report.bytes_after < size_before);
+        engine.set(b"post", b"compact").unwrap();
+    }
+
+    // Symlink must still be a symlink pointing to `target_path`, and `target_path`
+    // must hold the compacted + updated data.
+    assert!(
+        fs::symlink_metadata(&link_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "compact() with no_follow(false) must not replace the symlink itself"
+    );
+    assert!(fs::metadata(&target_path).unwrap().len() < size_before);
+    let reopened = Engine::open_read_only(&target_path).unwrap();
+    assert_eq!(reopened.get(b"post").unwrap(), Some(b"compact".to_vec()));
+    assert!(reopened.get(b"hot").unwrap().is_some());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn compact_keeps_lock_and_live_inode_if_sync_parent_dir_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "db-engine-sync-parent-fail-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("data.db");
+
+    let engine = Engine::open(&db_path).unwrap();
+    engine.set(b"k", b"v1").unwrap();
+    engine.set(b"k", b"v2").unwrap();
+
+    // Execute-only + write-only (`0o300`): temp creation and `fs::rename` succeed,
+    // while `File::open(parent)` in `sync_parent_dir` fails with `PermissionDenied`.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+
+    let compact_res = engine.compact();
+    // Skip assertion only if running as root where 0o300 is still readable.
+    if let Err(Error::Io(ref err)) = compact_res
+        && err.kind() == io::ErrorKind::PermissionDenied
+    {
+        // Lock on the renamed live inode MUST still be held!
+        assert!(matches!(Engine::open(&db_path), Err(Error::Locked)));
+
+        // Subsequent writes MUST land on the live renamed inode, never an unlinked inode.
+        engine.set(b"after_err", b"persisted").unwrap();
+        drop(engine);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let reopened = Engine::open_read_only(&db_path).unwrap();
+        assert_eq!(reopened.get(b"k").unwrap(), Some(b"v2".to_vec()));
+        assert_eq!(
+            reopened.get(b"after_err").unwrap(),
+            Some(b"persisted".to_vec())
+        );
+    } else {
+        drop(engine);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }
