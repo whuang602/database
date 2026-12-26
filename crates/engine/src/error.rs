@@ -10,16 +10,26 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// Underlying filesystem or OS I/O failure.
     Io(io::Error),
-    /// A write operation (`set` or `delete`) was attempted on a read-only handle.
+    /// A write operation (`set`, `delete`, `write_batch`, `compact`, etc.) was
+    /// attempted on a read-only handle.
     ReadOnly,
+    /// Another handle or process already holds a conflicting lock on the database file.
+    Locked,
     /// The file header is missing, truncated, or does not match the expected format.
     InvalidFormat { detail: &'static str },
     /// The file header specifies a format version this engine does not support.
     UnsupportedVersion { version: u8 },
-    /// A key or value exceeded the 32-bit on-disk length prefix (`u32::MAX`).
+    /// A key, value, or batch exceeded the 32-bit on-disk length prefix (`u32::MAX`).
     RecordTooLarge { field: &'static str, len: usize },
-    /// The log file contained malformed or truncated bytes at `offset`.
+    /// The log file contained malformed, truncated, or checksum-failing bytes at `offset`.
     CorruptRecord { offset: u64, detail: &'static str },
+    /// A batch optimistic-concurrency precondition failed because the key's
+    /// current version differed from the expected version.
+    VersionConflict {
+        key: Vec<u8>,
+        expected: Option<u64>,
+        actual: Option<u64>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -27,6 +37,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io(err) => write!(f, "i/o error: {err}"),
             Error::ReadOnly => write!(f, "database opened read-only"),
+            Error::Locked => write!(f, "database file is locked by another handle"),
             Error::InvalidFormat { detail } => write!(f, "invalid database format: {detail}"),
             Error::UnsupportedVersion { version } => {
                 write!(f, "unsupported database format version: {version}")
@@ -48,6 +59,15 @@ impl fmt::Display for Error {
             Error::CorruptRecord { offset, detail } => {
                 write!(f, "corrupt record at byte offset {offset}: {detail}")
             }
+            Error::VersionConflict {
+                key,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "version conflict for key {:?}: expected {expected:?}, actual {actual:?}",
+                String::from_utf8_lossy(key)
+            ),
         }
     }
 }
@@ -57,10 +77,12 @@ impl std::error::Error for Error {
         match self {
             Error::Io(err) => Some(err),
             Error::ReadOnly
+            | Error::Locked
             | Error::InvalidFormat { .. }
             | Error::UnsupportedVersion { .. }
             | Error::RecordTooLarge { .. }
-            | Error::CorruptRecord { .. } => None,
+            | Error::CorruptRecord { .. }
+            | Error::VersionConflict { .. } => None,
         }
     }
 }

@@ -401,3 +401,86 @@ fn cli_help_and_invalid_usage() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("error:"));
     assert!(!tmp.path.exists());
 }
+
+#[test]
+fn cli_keys_stats_and_compact_roundtrip() {
+    let tmp = TempFile::new("keys-compact");
+
+    for (k, v) in [
+        ("user:2", "bob"),
+        ("user:1", "alice"),
+        ("user:1", "alice-v2"),
+        ("conv:1", "general"),
+    ] {
+        let out = Command::new(BIN)
+            .arg("--path")
+            .arg(&tmp.path)
+            .args(["set", k, v])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    // List all keys (sorted).
+    let out = Command::new(BIN)
+        .arg("--path")
+        .arg(&tmp.path)
+        .args(["keys"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"conv:1\nuser:1\nuser:2\n");
+
+    // Prefix-filtered keys.
+    let out = Command::new(BIN)
+        .arg("--path")
+        .arg(&tmp.path)
+        .args(["keys", "user:"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"user:1\nuser:2\n");
+
+    // Stats show dead bytes before compaction.
+    let out = Command::new(BIN)
+        .arg("--path")
+        .arg(&tmp.path)
+        .args(["stats"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stats_before = String::from_utf8_lossy(&out.stdout);
+    assert!(stats_before.contains("live_keys: 3"));
+    assert!(!stats_before.contains("dead_bytes: 0"));
+
+    // Compact shrinks the file and zeroes dead_bytes.
+    let out = Command::new(BIN)
+        .arg("--path")
+        .arg(&tmp.path)
+        .args(["compact"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("compacted 3 keys"));
+
+    let out = Command::new(BIN)
+        .arg("--path")
+        .arg(&tmp.path)
+        .args(["stats"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stats_after = String::from_utf8_lossy(&out.stdout);
+    assert!(stats_after.contains("live_keys: 3"));
+    assert!(stats_after.contains("dead_bytes: 0"));
+
+    // Value still intact after compaction.
+    let out = Command::new(BIN)
+        .arg("--path")
+        .arg(&tmp.path)
+        .args(["get", "user:1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"alice-v2\n");
+}
